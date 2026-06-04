@@ -222,6 +222,321 @@ fn excessive_specializations_warning_does_not_block_qir_generation() {
 }
 
 #[test]
+fn defunctionalize_operand_block_set_reaches_qir() {
+    // Both programs reassign `f` to `Bar` before `f(5)` is evaluated, so the
+    // reaching definition is `Bar`: `Bar(5) = 105`, plus `z = 1` gives the
+    // angle `106.0`. They differ only in where `set f = Bar` sits — in an
+    // operand-position block versus at the top level — and both must specialize
+    // `f(5)` to `Bar` and emit `rz__body(double 106.0`.
+    let operand_block = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            function Foo(x : Int) : Int { x }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                let z = { set f = Bar; 0 } + 1;
+                Rz(IntAsDouble(f(5) + z), q);
+            }
+        }
+    "#;
+    let top_level = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            function Foo(x : Int) : Int { x }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                set f = Bar;
+                let z = 1;
+                Rz(IntAsDouble(f(5) + z), q);
+            }
+        }
+    "#;
+
+    let capabilities =
+        TargetCapabilityFlags::Adaptive | TargetCapabilityFlags::FloatingPointComputations;
+    let operand_block_qir = compile_source_to_qir(operand_block, capabilities);
+    let top_level_qir = compile_source_to_qir(top_level, capabilities);
+
+    assert!(
+        top_level_qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "top-level set should specialize f(5) to Bar -> 106.0; got:\n{top_level_qir}"
+    );
+    assert!(
+        operand_block_qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "operand-position set should specialize f(5) to Bar -> 106.0; got:\n{operand_block_qir}"
+    );
+    assert!(
+        !operand_block_qir.contains("__quantum__qis__rz__body(double 6.0"),
+        "operand-position set must not specialize f(5) to Foo -> 6.0; got:\n{operand_block_qir}"
+    );
+}
+
+/// A `set f = Bar` inside the short-circuited RHS of `false and { .. }` is NOT
+/// executed at runtime, so `f(5)` must keep the reaching definition `Foo`
+/// (`Foo(5) + 1 = 6.0`).
+#[test]
+fn defunctionalize_binop_andl_short_circuit_reaches_qir() {
+    let source = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            function Foo(x : Int) : Int { x }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                let b = false and { set f = Bar; true };
+                Rz(IntAsDouble(f(5) + 1), q);
+            }
+        }
+    "#;
+    let capabilities =
+        TargetCapabilityFlags::Adaptive | TargetCapabilityFlags::FloatingPointComputations;
+    let qir = compile_source_to_qir(source, capabilities);
+    assert!(
+        qir.contains("__quantum__qis__rz__body(double 6.0"),
+        "short-circuited `and` RHS must NOT reach f(5); expected Foo -> 6.0; got:\n{qir}"
+    );
+    assert!(
+        !qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "short-circuited `and` RHS must not specialize f(5) to Bar -> 106.0; got:\n{qir}"
+    );
+}
+
+/// A `set f = Bar` inside the short-circuited RHS of `true or { .. }` is NOT
+/// executed at runtime, so `f(5)` must keep `Foo` -> 6.0 (same `BinOp` arm).
+#[test]
+fn defunctionalize_binop_orl_short_circuit_reaches_qir() {
+    let source = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            function Foo(x : Int) : Int { x }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                let b = true or { set f = Bar; false };
+                Rz(IntAsDouble(f(5) + 1), q);
+            }
+        }
+    "#;
+    let capabilities =
+        TargetCapabilityFlags::Adaptive | TargetCapabilityFlags::FloatingPointComputations;
+    let qir = compile_source_to_qir(source, capabilities);
+    assert!(
+        qir.contains("__quantum__qis__rz__body(double 6.0"),
+        "short-circuited `or` RHS must NOT reach f(5); expected Foo -> 6.0; got:\n{qir}"
+    );
+    assert!(
+        !qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "short-circuited `or` RHS must not specialize f(5) to Bar -> 106.0; got:\n{qir}"
+    );
+}
+
+/// A `set f = Bar` inside the short-circuited RHS of a logical compound-assign
+/// `set b and= { .. }` is NOT executed when the LHS short-circuits, so `f(5)`
+/// must keep `Foo` -> 6.0 (distinct `AssignOp` arm, same fork/join fix).
+#[test]
+fn defunctionalize_assignop_andl_short_circuit_reaches_qir() {
+    let source = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            function Foo(x : Int) : Int { x }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                mutable b = false;
+                set b and= { set f = Bar; false };
+                Rz(IntAsDouble(f(5) + 1), q);
+            }
+        }
+    "#;
+    let capabilities =
+        TargetCapabilityFlags::Adaptive | TargetCapabilityFlags::FloatingPointComputations;
+    let qir = compile_source_to_qir(source, capabilities);
+    assert!(
+        qir.contains("__quantum__qis__rz__body(double 6.0"),
+        "short-circuited `and=` RHS must NOT reach f(5); expected Foo -> 6.0; got:\n{qir}"
+    );
+    assert!(
+        !qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "short-circuited `and=` RHS must not specialize f(5) to Bar -> 106.0; got:\n{qir}"
+    );
+}
+
+/// A `set f = Bar` inside the short-circuited RHS of a logical compound-assign
+/// `set b or= { .. }` is NOT executed when the LHS short-circuits, so `f(5)`
+/// must keep `Foo` -> 6.0.
+#[test]
+fn defunctionalize_assignop_orl_short_circuit_reaches_qir() {
+    let source = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            function Foo(x : Int) : Int { x }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                mutable b = true;
+                set b or= { set f = Bar; false };
+                Rz(IntAsDouble(f(5) + 1), q);
+            }
+        }
+    "#;
+    let capabilities =
+        TargetCapabilityFlags::Adaptive | TargetCapabilityFlags::FloatingPointComputations;
+    let qir = compile_source_to_qir(source, capabilities);
+    assert!(
+        qir.contains("__quantum__qis__rz__body(double 6.0"),
+        "short-circuited `or=` RHS must NOT reach f(5); expected Foo -> 6.0; got:\n{qir}"
+    );
+    assert!(
+        !qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "short-circuited `or=` RHS must not specialize f(5) to Bar -> 106.0; got:\n{qir}"
+    );
+}
+
+/// In `(new Rec { A = f(5), B = 0 }) w/ B <- { set f = Bar; 0 }`, runtime
+/// evaluates the replace operand (`set f = Bar`) BEFORE the record operand
+/// (containing `f(5)`), so `f(5)` specializes to `Bar` -> 106.0.
+#[test]
+fn defunctionalize_update_field_replace_first_reaches_qir() {
+    let source = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            struct Rec { A : Int, B : Int }
+            function Foo(x : Int) : Int { x }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                let r = (new Rec { A = f(5), B = 0 }) w/ B <- { set f = Bar; 0 };
+                Rz(IntAsDouble(r.A + 1), q);
+            }
+        }
+    "#;
+    let capabilities =
+        TargetCapabilityFlags::Adaptive | TargetCapabilityFlags::FloatingPointComputations;
+    let qir = compile_source_to_qir(source, capabilities);
+    assert!(
+        qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "UpdateField replace-then-record must specialize f(5) to Bar -> 106.0; got:\n{qir}"
+    );
+    assert!(
+        !qir.contains("__quantum__qis__rz__body(double 6.0"),
+        "UpdateField must not specialize f(5) to Foo -> 6.0; got:\n{qir}"
+    );
+}
+
+/// In `[f(5), 0] w/ 1 <- { set f = Bar; 0 }`, runtime evaluates the index then
+/// the replace operand (`set f = Bar`) BEFORE the container operand (containing
+/// `f(5)`), so `f(5)` specializes to `Bar` -> 106.0.
+#[test]
+fn defunctionalize_update_index_replace_first_reaches_qir() {
+    let source = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            function Foo(x : Int) : Int { x }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                let arr = [f(5), 0] w/ 1 <- { set f = Bar; 0 };
+                Rz(IntAsDouble(arr[0] + 1), q);
+            }
+        }
+    "#;
+    let capabilities =
+        TargetCapabilityFlags::Adaptive | TargetCapabilityFlags::FloatingPointComputations;
+    let qir = compile_source_to_qir(source, capabilities);
+    assert!(
+        qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "UpdateIndex index-replace-container must specialize f(5) to Bar -> 106.0; got:\n{qir}"
+    );
+    assert!(
+        !qir.contains("__quantum__qis__rz__body(double 6.0"),
+        "UpdateIndex must not specialize f(5) to Foo -> 6.0; got:\n{qir}"
+    );
+}
+
+/// `f` is reassigned to `Bar` inside the right-hand side of a short-circuiting
+/// `and` whose condition is a measurement outcome, so whether the reassignment
+/// happens is only known at runtime:
+///
+/// ```qsharp
+/// mutable f = Foo;
+/// let cond = MResetZ(q) == Zero;
+/// let b = cond and { set f = Bar; true };  // RHS runs only when cond is true
+/// Rz(IntAsDouble(f(5) + 1), q);
+/// ```
+///
+/// Because `and` only evaluates its right-hand side when the left side is true,
+/// the later `f(5)` must call:
+///   * `Bar` when `cond` is true  -> `Bar(5) + 1 = 106`,
+///   * `Foo` when `cond` is false -> `Foo(5) + 1 = 6`.
+///
+/// The two outcomes cannot be folded to a single constant, so the generated QIR
+/// keeps both branches and merges them with a `phi i64 [105, ...], [6, ...]`
+/// (the `+ 1` is added after the merge), then passes that runtime value to `Rz`
+/// as `double %...`. This verifies the call is dispatched against the correct
+/// per-branch definition of `f` and that the measurement-dependent condition
+/// still produces valid QIR rather than failing codegen.
+#[test]
+fn defunctionalize_binop_andl_runtime_dynamic_branch_split_reaches_qir() {
+    let source = r#"
+        namespace Test {
+            import Std.Convert.IntAsDouble;
+            function Foo(x : Int) : Int { x + 1 }
+            function Bar(x : Int) : Int { x + 100 }
+            @EntryPoint()
+            operation Main() : Unit {
+                use q = Qubit();
+                mutable f = Foo;
+                let cond = MResetZ(q) == Zero;
+                let b = cond and { set f = Bar; true };
+                Rz(IntAsDouble(f(5) + 1), q);
+            }
+        }
+    "#;
+    let capabilities = TargetCapabilityFlags::Adaptive
+        | TargetCapabilityFlags::IntegerComputations
+        | TargetCapabilityFlags::FloatingPointComputations;
+    let qir = compile_source_to_qir(source, capabilities);
+    // cond-true arm runs the RHS -> f = Bar -> Bar(5) = 105.
+    assert!(
+        qir.contains("phi i64 [105,"),
+        "cond-true arm must resolve f(5) to Bar (Bar(5) = 105); got:\n{qir}"
+    );
+    // cond-false arm short-circuits past the RHS -> f stays Foo -> Foo(5) = 6.
+    assert!(
+        qir.contains(", [6,"),
+        "cond-false arm must resolve f(5) to Foo (Foo(5) = 6); got:\n{qir}"
+    );
+    // The Rz angle is the runtime branch-split result, never a folded constant.
+    assert!(
+        qir.contains("__quantum__qis__rz__body(double %"),
+        "Rz angle must be the runtime phi value, not a folded constant; got:\n{qir}"
+    );
+    assert!(
+        !qir.contains("__quantum__qis__rz__body(double 6.0")
+            && !qir.contains("__quantum__qis__rz__body(double 106.0"),
+        "runtime-dynamic dispatch must not constant-fold the Rz angle; got:\n{qir}"
+    );
+}
+
+#[test]
 fn unsupported_profile_patterns_return_pass_errors() {
     let res = compile_source_to_qir_result(
         indoc::indoc! {r#"

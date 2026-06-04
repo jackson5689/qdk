@@ -827,6 +827,247 @@ fn tuple_decompose_candidate_in_while_loop_decomposes() {
     );
 }
 
+#[test]
+fn tuple_decompose_candidate_in_binop_operand_block_decomposes() {
+    // Tuple `let` bindings `t` and `u` nested inside blocks in BinOp operand
+    // position (`{ ... } + { ... }`) decompose, alongside the top-level binding
+    // `top`.
+    let source = "struct Pair { A : Int, B : Int }
+            function Main() : Int {
+                let top = new Pair { A = 10, B = 20 };
+                let z = { let t = new Pair { A = 1, B = 2 }; t.A } + { let u = new Pair { A = 3, B = 4 }; u.B };
+                top.A + top.B + z
+            }";
+    check_before_after_tuple_decompose(
+        source,
+        &expect![[r#"
+        BEFORE:
+        // namespace test
+        newtype Pair = (Int, Int);
+        function Main() : Int {
+            let top : (Int, Int) = (10, 20);
+            let z : Int = {
+                let t : (Int, Int) = (1, 2);
+                t::Item < 0 >
+            } + {
+                let u : (Int, Int) = (3, 4);
+                u::Item < 1 >
+            };
+            top::Item < 0 > + top::Item < 1 > + z
+        }
+        // entry
+        Main()
+
+        AFTER:
+        // namespace test
+        newtype Pair = (Int, Int);
+        function Main() : Int {
+            let (top_0 : Int, top_1 : Int) = (10, 20);
+            let z : Int = {
+                let (t_0 : Int, t_1 : Int) = (1, 2);
+                t_0
+            } + {
+                let (u_0 : Int, u_1 : Int) = (3, 4);
+                u_1
+            };
+            top_0 + top_1 + z
+        }
+        // entry
+        Main()
+    "#]],
+    );
+}
+
+#[test]
+fn tuple_decompose_candidate_in_call_arg_block_decomposes() {
+    // Tuple `let` binding `c` nested inside a block passed as a call argument
+    // decomposes, alongside the top-level binding `top`.
+    let source = "struct Pair { A : Int, B : Int }
+            function Sum(x : Int) : Int { x }
+            function Main() : Int {
+                let top = new Pair { A = 10, B = 20 };
+                let z = Sum({ let c = new Pair { A = 5, B = 6 }; c.A + c.B });
+                top.A + top.B + z
+            }";
+    check_before_after_tuple_decompose(
+        source,
+        &expect![[r#"
+        BEFORE:
+        // namespace test
+        newtype Pair = (Int, Int);
+        function Sum(x : Int) : Int {
+            x
+        }
+        function Main() : Int {
+            let top : (Int, Int) = (10, 20);
+            let z : Int = Sum({
+                let c : (Int, Int) = (5, 6);
+                c::Item < 0 > + c::Item < 1 >
+            });
+            top::Item < 0 > + top::Item < 1 > + z
+        }
+        // entry
+        Main()
+
+        AFTER:
+        // namespace test
+        newtype Pair = (Int, Int);
+        function Sum(x : Int) : Int {
+            x
+        }
+        function Main() : Int {
+            let (top_0 : Int, top_1 : Int) = (10, 20);
+            let z : Int = Sum({
+                let (c_0 : Int, c_1 : Int) = (5, 6);
+                c_0 + c_1
+            });
+            top_0 + top_1 + z
+        }
+        // entry
+        Main()
+    "#]],
+    );
+}
+
+#[test]
+fn tuple_decompose_candidate_in_condition_block_decomposes() {
+    // Tuple `let` binding `d` nested inside a block used as an `if` condition
+    // decomposes, alongside the top-level binding `top`.
+    let source = "struct Pair { A : Int, B : Int }
+            function Main() : Int {
+                let top = new Pair { A = 10, B = 20 };
+                mutable r = 0;
+                if { let d = new Pair { A = 1, B = 0 }; d.A > d.B } {
+                    r = 1;
+                }
+                top.A + top.B + r
+            }";
+    check_before_after_tuple_decompose(
+        source,
+        &expect![[r#"
+        BEFORE:
+        // namespace test
+        newtype Pair = (Int, Int);
+        function Main() : Int {
+            let top : (Int, Int) = (10, 20);
+            mutable r : Int = 0;
+            if {
+                let d : (Int, Int) = (1, 0);
+                d::Item < 0 > > d::Item < 1 >
+            }
+            {
+                r = 1;
+            }
+
+            top::Item < 0 > + top::Item < 1 > + r
+        }
+        // entry
+        Main()
+
+        AFTER:
+        // namespace test
+        newtype Pair = (Int, Int);
+        function Main() : Int {
+            let (top_0 : Int, top_1 : Int) = (10, 20);
+            mutable r : Int = 0;
+            if {
+                let (d_0 : Int, d_1 : Int) = (1, 0);
+                d_0 > d_1
+            }
+            {
+                r = 1;
+            }
+
+            top_0 + top_1 + r
+        }
+        // entry
+        Main()
+    "#]],
+    );
+}
+
+#[test]
+fn tuple_decompose_candidate_in_binop_operand_block_scalar_replaced_across_fixpoint() {
+    // Fixpoint counterpart of
+    // `tuple_decompose_candidate_in_binop_operand_block_decomposes`: run through
+    // the `... -> arg_promote -> second tuple-decompose` ordering so the operand-block
+    // tuple bindings `t` and `u` are fully scalar-replaced, leaving no surviving
+    // `(Int, Int)` tuple local.
+    check_to(
+        indoc! {"
+            namespace Test {
+                struct Pair { A : Int, B : Int }
+                @EntryPoint()
+                function Main() : Int {
+                    let top = new Pair { A = 10, B = 20 };
+                    let z = { let t = new Pair { A = 1, B = 2 }; t.A } + { let u = new Pair { A = 3, B = 4 }; u.B };
+                    top.A + top.B + z
+                }
+            }
+        "},
+        PipelineStage::TupleDecompose2,
+        &expect![[r#"
+            Callable Main: input=Tuple()
+              local: Tuple(Bind(top_0: Int), Bind(top_1: Int))
+              local: Bind(z: Int)"#]],
+    );
+}
+
+#[test]
+fn tuple_decompose_candidate_in_call_arg_block_scalar_replaced_across_fixpoint() {
+    // Fixpoint counterpart of
+    // `tuple_decompose_candidate_in_call_arg_block_decomposes`: the call-argument
+    // block tuple binding `c` is fully scalar-replaced across the fixpoint.
+    check_to(
+        indoc! {"
+            namespace Test {
+                struct Pair { A : Int, B : Int }
+                function Sum(x : Int) : Int { x }
+                @EntryPoint()
+                function Main() : Int {
+                    let top = new Pair { A = 10, B = 20 };
+                    let z = Sum({ let c = new Pair { A = 5, B = 6 }; c.A + c.B });
+                    top.A + top.B + z
+                }
+            }
+        "},
+        PipelineStage::TupleDecompose2,
+        &expect![[r#"
+            Callable Main: input=Tuple()
+              local: Tuple(Bind(top_0: Int), Bind(top_1: Int))
+              local: Bind(z: Int)
+            Callable Sum: input=Bind(x: Int)"#]],
+    );
+}
+
+#[test]
+fn tuple_decompose_candidate_in_condition_block_scalar_replaced_across_fixpoint() {
+    // Fixpoint counterpart of
+    // `tuple_decompose_candidate_in_condition_block_decomposes`: the `if`-condition
+    // block tuple binding `d` is fully scalar-replaced across the fixpoint.
+    check_to(
+        indoc! {"
+            namespace Test {
+                struct Pair { A : Int, B : Int }
+                @EntryPoint()
+                function Main() : Int {
+                    let top = new Pair { A = 10, B = 20 };
+                    mutable r = 0;
+                    if { let d = new Pair { A = 1, B = 0 }; d.A > d.B } {
+                        r = 1;
+                    }
+                    top.A + top.B + r
+                }
+            }
+        "},
+        PipelineStage::TupleDecompose2,
+        &expect![[r#"
+            Callable Main: input=Tuple()
+              local: Tuple(Bind(top_0: Int), Bind(top_1: Int))
+              local: mutable Bind(r: Int)"#]],
+    );
+}
+
 fn collect_local_patterns_recursive(package: &qsc_fir::fir::Package) -> Vec<String> {
     let mut patterns = Vec::new();
     for item in package.items.values() {

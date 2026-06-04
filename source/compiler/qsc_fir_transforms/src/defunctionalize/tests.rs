@@ -847,3 +847,1258 @@ fn cross_package_return_stmt_is_analyzed() {
     let errors = defunctionalize(&mut fir_store, fir_pkg_id, &mut assigner);
     assert_no_defunctionalization_errors("cross_package_return_stmt_is_analyzed", &errors);
 }
+
+// ---------------------------------------------------------------------------
+// Flow-analysis completeness tests.
+//
+// These cover operand-position and program-point sensitivity in the
+// defunctionalize flow analysis (`analyze_expr_flow` /
+// `collect_assigned_vars_expr` and program-point-sensitive call recording).
+// Each test pairs a top-level `set` with the same reassignment nested in an
+// operand-position child; both must specialize calls to the reaching
+// definition.
+
+/// A `set f = Bar` in a `BinOp` operand block is observed in evaluation order,
+/// so the later `f(5)` specializes to the reaching definition `Bar` (it ran
+/// before the call), matching the top-level-`set` case.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn operand_block_set_specializes_to_reaching_definition() {
+    // Top-level `set f = Bar;` -> f(5) resolves to Bar.
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            f = Bar;
+            let z = 1;
+            f(5)
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                f = Bar;
+                let z : Int = 1;
+                f(5)
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                f = Bar;
+                let z : Int = 1;
+                Bar(5)
+            }
+            // entry
+            Main()
+        "#]],
+    );
+
+    // `set f = Bar` in the left operand block of `+ 1` -> f(5) resolves to Bar.
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            let z = { set f = Bar; 0 } + 1;
+            f(5)
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let z : Int = {
+                    f = Bar;
+                    0
+                } + 1;
+                f(5)
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let z : Int = {
+                    f = Bar;
+                    0
+                } + 1;
+                Bar(5)
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// An operand-position `set f = Bar` inside a loop body forces `f` to
+/// `Dynamic`, so the post-loop `f(5)` is not specialized. A `Dynamic` callable
+/// consumed by a direct call leaves an unresolved value, surfacing a
+/// `FixpointNotReached` error, exactly like the top-level-`set`-in-loop case.
+#[test]
+fn loop_operand_block_set_forces_dynamic() {
+    fn assert_forces_dynamic(context: &str, source: &str) {
+        let (mut store, package_id) = compile_to_monomorphized_fir(source);
+        let mut assigner = qsc_fir::assigner::Assigner::from_package(store.get(package_id));
+        let errors = defunctionalize(&mut store, package_id, &mut assigner);
+        assert_eq!(
+            errors.len(),
+            1,
+            "{context}: expected the loop-reassigned callable to be forced Dynamic \
+             (one unresolved direct call), got: {}",
+            format_defunctionalization_errors(&errors)
+        );
+        assert!(
+            matches!(errors[0], super::Error::FixpointNotReached(..)),
+            "{context}: expected FixpointNotReached error, got {:?}",
+            errors[0]
+        );
+    }
+
+    // Top-level `set` inside the loop body forces `f` Dynamic.
+    assert_forces_dynamic(
+        "top-level set in loop",
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            for i in 0..2 {
+                f = Bar;
+            }
+            f(5)
+        }
+        "#,
+    );
+
+    // `set f = Bar` in an operand block inside the loop also forces `f` Dynamic,
+    // producing the same error.
+    assert_forces_dynamic(
+        "operand-block set in loop",
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            for i in 0..2 {
+                let z = { set f = Bar; 0 } + 1;
+            }
+            f(5)
+        }
+        "#,
+    );
+}
+
+/// Straight-line call resolution is program-point-sensitive: the `f(1)` that
+/// precedes `set f = Bar` specializes to `Foo`, while the later `f(2)`
+/// specializes to `Bar`.
+#[test]
+fn straight_line_reassignment_is_position_sensitive() {
+    // No reassignment: both calls resolve to `Foo`.
+    check_rewrite(
+        r#"
+        operation Foo(x : Int) : Unit {}
+        operation Bar(x : Int) : Unit {}
+        operation Main() : Unit {
+            mutable f = Foo;
+            f(1);
+            f(2);
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            operation Foo(x : Int) : Unit {}
+            operation Bar(x : Int) : Unit {}
+            operation Main() : Unit {
+                mutable f : (Int => Unit) = Foo;
+                f(1);
+                f(2);
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            operation Foo(x : Int) : Unit {}
+            operation Bar(x : Int) : Unit {}
+            operation Main() : Unit {
+                mutable f : (Int => Unit) = Foo;
+                Foo(1);
+                Foo(2);
+            }
+            // entry
+            Main()
+        "#]],
+    );
+
+    // A call before and after a top-level `set f = Bar`.
+    check_rewrite(
+        r#"
+        operation Foo(x : Int) : Unit {}
+        operation Bar(x : Int) : Unit {}
+        operation Main() : Unit {
+            mutable f = Foo;
+            f(1);
+            f = Bar;
+            f(2);
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            operation Foo(x : Int) : Unit {}
+            operation Bar(x : Int) : Unit {}
+            operation Main() : Unit {
+                mutable f : (Int => Unit) = Foo;
+                f(1);
+                f = Bar;
+                f(2);
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            operation Foo(x : Int) : Unit {}
+            operation Bar(x : Int) : Unit {}
+            operation Main() : Unit {
+                mutable f : (Int => Unit) = Foo;
+                Foo(1);
+                f = Bar;
+                Bar(2);
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// Passing a mutable callable local to a higher-order function after an
+/// operand-position `set` threads the reaching definition `Bar` into the
+/// specialized `Apply` variant, matching the top-level-`set` case.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn hof_operand_block_set_specializes_reaching_definition() {
+    // Top-level `set f = Bar;` -> specializes to `Apply_Bar_`.
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        function Apply(g : Int -> Int, x : Int) : Int { g(x) }
+        operation Main() : Int {
+            mutable f = Foo;
+            f = Bar;
+            let z = 1;
+            Apply(f, 5)
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            function Apply(g : (Int -> Int), x : Int) : Int {
+                g(x)
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                f = Bar;
+                let z : Int = 1;
+                Apply(f, 5)
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            function Apply(g : (Int -> Int), x : Int) : Int {
+                g(x)
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                f = Bar;
+                let z : Int = 1;
+                Apply_Bar_(5)
+            }
+            function Apply_Bar_(x : Int) : Int {
+                Bar(x)
+            }
+            // entry
+            Main()
+        "#]],
+    );
+
+    // `set f = Bar` in an operand block before the HOF call.
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        function Apply(g : Int -> Int, x : Int) : Int { g(x) }
+        operation Main() : Int {
+            mutable f = Foo;
+            let z = { set f = Bar; 0 } + 1;
+            Apply(f, 5)
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            function Apply(g : (Int -> Int), x : Int) : Int {
+                g(x)
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let z : Int = {
+                    f = Bar;
+                    0
+                } + 1;
+                Apply(f, 5)
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            function Apply(g : (Int -> Int), x : Int) : Int {
+                g(x)
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let z : Int = {
+                    f = Bar;
+                    0
+                } + 1;
+                Apply_Bar_(5)
+            }
+            function Apply_Bar_(x : Int) : Int {
+                Bar(x)
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// An operand-position conditional `set` forms the `Multi` lattice so the call
+/// emits multi-way dispatch (`if true { X } else { H }`), matching the
+/// statement-level case.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn operand_block_conditional_set_preserves_dispatch() {
+    // Statement-level conditional `set`: multi-way dispatch.
+    check_rewrite(
+        r#"
+        operation ApplyOp(op : Qubit => Unit, q : Qubit) : Unit {
+            op(q);
+        }
+        operation Main() : Unit {
+            use q = Qubit();
+            mutable op = H;
+            if true { set op = X; }
+            ApplyOp(op, q);
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            operation ApplyOp(op : (Qubit => Unit), q : Qubit) : Unit {
+                op(q);
+            }
+            operation Main() : Unit {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable op : (Qubit => Unit is Adj + Ctl) = H;
+                if true {
+                    op = X;
+                }
+
+                ApplyOp_AdjCtl_(op, q);
+                __quantum__rt__qubit_release(q);
+            }
+            operation ApplyOp_AdjCtl_(op : (Qubit => Unit is Adj + Ctl), q : Qubit) : Unit {
+                op(q);
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            operation ApplyOp(op : (Qubit => Unit), q : Qubit) : Unit {
+                op(q);
+            }
+            operation Main() : Unit {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable op : (Qubit => Unit is Adj + Ctl) = H;
+                if true {
+                    op = X;
+                }
+
+                if true {
+                    ApplyOp_AdjCtl__X_(q)
+                } else {
+                    ApplyOp_AdjCtl__H_(q)
+                };
+                __quantum__rt__qubit_release(q);
+            }
+            operation ApplyOp_AdjCtl_(op : (Qubit => Unit is Adj + Ctl), q : Qubit) : Unit {
+                op(q);
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            operation ApplyOp_AdjCtl__X_(q : Qubit) : Unit {
+                X(q);
+            }
+            operation ApplyOp_AdjCtl__H_(q : Qubit) : Unit {
+                H(q);
+            }
+            // entry
+            Main()
+        "#]],
+    );
+
+    // The conditional `set` lives in an operand block of `+ 1`.
+    check_rewrite(
+        r#"
+        operation ApplyOp(op : Qubit => Unit, q : Qubit) : Unit {
+            op(q);
+        }
+        operation Main() : Unit {
+            use q = Qubit();
+            mutable op = H;
+            let z = (if true { set op = X; 0 } else { 0 }) + 1;
+            ApplyOp(op, q);
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            operation ApplyOp(op : (Qubit => Unit), q : Qubit) : Unit {
+                op(q);
+            }
+            operation Main() : Unit {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable op : (Qubit => Unit is Adj + Ctl) = H;
+                let z : Int = if true {
+                    op = X;
+                    0
+                } else {
+                    0
+                } + 1;
+                ApplyOp_AdjCtl_(op, q);
+                __quantum__rt__qubit_release(q);
+            }
+            operation ApplyOp_AdjCtl_(op : (Qubit => Unit is Adj + Ctl), q : Qubit) : Unit {
+                op(q);
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            operation ApplyOp(op : (Qubit => Unit), q : Qubit) : Unit {
+                op(q);
+            }
+            operation Main() : Unit {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable op : (Qubit => Unit is Adj + Ctl) = H;
+                let z : Int = if true {
+                    op = X;
+                    0
+                } else {
+                    0
+                } + 1;
+                if true {
+                    ApplyOp_AdjCtl__X_(q)
+                } else {
+                    ApplyOp_AdjCtl__H_(q)
+                };
+                __quantum__rt__qubit_release(q);
+            }
+            operation ApplyOp_AdjCtl_(op : (Qubit => Unit is Adj + Ctl), q : Qubit) : Unit {
+                op(q);
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            operation ApplyOp_AdjCtl__X_(q : Qubit) : Unit {
+                X(q);
+            }
+            operation ApplyOp_AdjCtl__H_(q : Qubit) : Unit {
+                H(q);
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// When a branch contains a statement-level `set op = Y` followed by an
+/// operand-position `set op = X`, the dispatch arm for that branch targets the
+/// reaching definition `X`, matching the all-statement-level case.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn operand_block_set_in_branch_uses_correct_arm() {
+    // Both sets at statement level: true arm dispatches X.
+    check_rewrite(
+        r#"
+        operation ApplyOp(op : Qubit => Unit, q : Qubit) : Unit {
+            op(q);
+        }
+        operation Main() : Unit {
+            use q = Qubit();
+            mutable op = H;
+            if true {
+                set op = Y;
+                set op = X;
+            }
+            ApplyOp(op, q);
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            operation ApplyOp(op : (Qubit => Unit), q : Qubit) : Unit {
+                op(q);
+            }
+            operation Main() : Unit {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable op : (Qubit => Unit is Adj + Ctl) = H;
+                if true {
+                    op = Y;
+                    op = X;
+                }
+
+                ApplyOp_AdjCtl_(op, q);
+                __quantum__rt__qubit_release(q);
+            }
+            operation ApplyOp_AdjCtl_(op : (Qubit => Unit is Adj + Ctl), q : Qubit) : Unit {
+                op(q);
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            operation ApplyOp(op : (Qubit => Unit), q : Qubit) : Unit {
+                op(q);
+            }
+            operation Main() : Unit {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable op : (Qubit => Unit is Adj + Ctl) = H;
+                if true {
+                    op = Y;
+                    op = X;
+                }
+
+                if true {
+                    ApplyOp_AdjCtl__X_(q)
+                } else {
+                    ApplyOp_AdjCtl__H_(q)
+                };
+                __quantum__rt__qubit_release(q);
+            }
+            operation ApplyOp_AdjCtl_(op : (Qubit => Unit is Adj + Ctl), q : Qubit) : Unit {
+                op(q);
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            operation ApplyOp_AdjCtl__X_(q : Qubit) : Unit {
+                X(q);
+            }
+            operation ApplyOp_AdjCtl__H_(q : Qubit) : Unit {
+                H(q);
+            }
+            // entry
+            Main()
+        "#]],
+    );
+
+    // The second `set op = X` in an operand block.
+    check_rewrite(
+        r#"
+        operation ApplyOp(op : Qubit => Unit, q : Qubit) : Unit {
+            op(q);
+        }
+        operation Main() : Unit {
+            use q = Qubit();
+            mutable op = H;
+            if true {
+                set op = Y;
+                let z = ({ set op = X; 0 }) + 0;
+            }
+            ApplyOp(op, q);
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            operation ApplyOp(op : (Qubit => Unit), q : Qubit) : Unit {
+                op(q);
+            }
+            operation Main() : Unit {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable op : (Qubit => Unit is Adj + Ctl) = H;
+                if true {
+                    op = Y;
+                    let z : Int = {
+                        op = X;
+                        0
+                    } + 0;
+                }
+
+                ApplyOp_AdjCtl_(op, q);
+                __quantum__rt__qubit_release(q);
+            }
+            operation ApplyOp_AdjCtl_(op : (Qubit => Unit is Adj + Ctl), q : Qubit) : Unit {
+                op(q);
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            operation ApplyOp(op : (Qubit => Unit), q : Qubit) : Unit {
+                op(q);
+            }
+            operation Main() : Unit {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable op : (Qubit => Unit is Adj + Ctl) = H;
+                if true {
+                    op = Y;
+                    let z : Int = {
+                        op = X;
+                        0
+                    } + 0;
+                }
+
+                if true {
+                    ApplyOp_AdjCtl__X_(q)
+                } else {
+                    ApplyOp_AdjCtl__H_(q)
+                };
+                __quantum__rt__qubit_release(q);
+            }
+            operation ApplyOp_AdjCtl_(op : (Qubit => Unit is Adj + Ctl), q : Qubit) : Unit {
+                op(q);
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            operation ApplyOp_AdjCtl__X_(q : Qubit) : Unit {
+                X(q);
+            }
+            operation ApplyOp_AdjCtl__H_(q : Qubit) : Unit {
+                H(q);
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// An array-of-tuples index dispatch whose tuple-pattern binding
+/// (`let (initializer, _basis) = ops[i]`) is nested inside an operand-position
+/// block resolves its tuple field path, so the indexed call is rewritten into
+/// an `if`/`else` index dispatch.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn operand_block_tuple_pattern_dispatch_resolves_field_path() {
+    check_rewrite(
+        r#"
+        operation Main() : Unit {
+            let ops = [(I, PauliZ), (X, PauliZ)];
+            for i in 0..1 {
+                use q = Qubit();
+                let z = { let (initializer, _basis) = ops[i]; initializer(q); 0 } + 1;
+            }
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            operation Main() : Unit {
+                let ops : ((Qubit => Unit is Adj + Ctl), Pauli)[] = [(I, PauliZ), (X, PauliZ)];
+                {
+                    let _range_id_53 : Range = 0..1;
+                    mutable _index_id_56 : Int = _range_id_53::Start;
+                    let _step_id_61 : Int = _range_id_53::Step;
+                    let _end_id_66 : Int = _range_id_53::End;
+                    while _step_id_61 > 0 and _index_id_56 <= _end_id_66 or _step_id_61 < 0 and _index_id_56 >= _end_id_66 {
+                        let i : Int = _index_id_56;
+                        let q : Qubit = __quantum__rt__qubit_allocate();
+                        let z : Int = {
+                            let (initializer : (Qubit => Unit is Adj + Ctl), _basis : Pauli) = ops[i];
+                            initializer(q);
+                            0
+                        } + 1;
+                        _index_id_56 += _step_id_61;
+                        __quantum__rt__qubit_release(q);
+                    }
+
+                }
+
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            operation Main() : Unit {
+                let ops : ((Qubit => Unit is Adj + Ctl), Pauli)[] = [(I, PauliZ), (X, PauliZ)];
+                {
+                    let _range_id_53 : Range = 0..1;
+                    mutable _index_id_56 : Int = _range_id_53::Start;
+                    let _step_id_61 : Int = _range_id_53::Step;
+                    let _end_id_66 : Int = _range_id_53::End;
+                    while _step_id_61 > 0 and _index_id_56 <= _end_id_66 or _step_id_61 < 0 and _index_id_56 >= _end_id_66 {
+                        let i : Int = _index_id_56;
+                        let q : Qubit = __quantum__rt__qubit_allocate();
+                        let z : Int = {
+                            if i == 0 {
+                                I(q)
+                            } else {
+                                X(q)
+                            };
+                            0
+                        } + 1;
+                        _index_id_56 += _step_id_61;
+                        __quantum__rt__qubit_release(q);
+                    }
+
+                }
+
+            }
+            function Length(a : Qubit[]) : Int {
+                body intrinsic;
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// A `set f = Bar` inside the short-circuited RHS of `false and { .. }` is NOT
+/// executed at runtime, so the later `f(5)` must keep the reaching definition
+/// `Foo`. The fork/join arm applies the RHS conditionally rather than
+/// unconditionally overwriting the lattice.
+#[test]
+fn binop_andl_short_circuit_rhs_set_does_not_reach_call() {
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            let b = false and { set f = Bar; true };
+            f(5)
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let b : Bool = false and {
+                    f = Bar;
+                    true
+                };
+                f(5)
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let b : Bool = false and {
+                    f = Bar;
+                    true
+                };
+                if false {
+                    Bar(5)
+                } else {
+                    Foo(5)
+                }
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// A `set f = Bar` inside the short-circuited RHS of `true or { .. }` is NOT
+/// executed at runtime, so the later `f(5)` must keep the reaching definition
+/// `Foo` (same fork/join arm as `and`).
+#[test]
+fn binop_orl_short_circuit_rhs_set_does_not_reach_call() {
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            let b = true or { set f = Bar; false };
+            f(5)
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let b : Bool = true or {
+                    f = Bar;
+                    false
+                };
+                f(5)
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let b : Bool = true or {
+                    f = Bar;
+                    false
+                };
+                if true {
+                    Foo(5)
+                } else {
+                    Bar(5)
+                }
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// A `set f = Bar` inside the short-circuited RHS of a logical compound-assign
+/// `set b and= { .. }` (a DISTINCT `AssignOp` arm) is NOT executed when the LHS
+/// short-circuits, so the later `f(5)` must keep the reaching definition `Foo`.
+#[test]
+fn assignop_andl_short_circuit_rhs_set_does_not_reach_call() {
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            mutable b = false;
+            set b and= { set f = Bar; false };
+            f(5)
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                mutable b : Bool = false;
+                b and= {
+                    f = Bar;
+                    false
+                };
+                f(5)
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                mutable b : Bool = false;
+                b and= {
+                    f = Bar;
+                    false
+                };
+                if b {
+                    Bar(5)
+                } else {
+                    Foo(5)
+                }
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// In `(new Rec { A = f(5), B = 0 }) w/ B <- { set f = Bar; 0 }`, runtime
+/// evaluates the replace operand (`set f = Bar`) BEFORE the record operand
+/// (which contains `f(5)`), so the call resolves to the reaching definition
+/// `Bar`. The reordered `UpdateField` arm recurses replace-then-record.
+#[test]
+fn update_field_replace_then_record_order_reaches_call() {
+    check_rewrite(
+        r#"
+        struct Rec { A : Int, B : Int }
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            let r = (new Rec { A = f(5), B = 0 }) w/ B <- { set f = Bar; 0 };
+            r.A
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            newtype Rec = (Int, Int);
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let r : __UDT_Item_1__Package_2_ = new Rec {
+                    A = f(5),
+                    B = 0
+                }
+                    w/::B <- {
+                    f = Bar;
+                    0
+                };
+                r::A
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            newtype Rec = (Int, Int);
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let r : __UDT_Item_1__Package_2_ = new Rec {
+                    A = Bar(5),
+                    B = 0
+                }
+                    w/::B <- {
+                    f = Bar;
+                    0
+                };
+                r::A
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// In `[f(5), 0] w/ 1 <- { set f = Bar; 0 }`, runtime evaluates the index then
+/// the replace operand (`set f = Bar`) BEFORE the container operand (which
+/// contains `f(5)`), so the call resolves to the reaching definition `Bar`.
+/// The reordered `UpdateIndex` arm recurses index-replace-container(last).
+#[test]
+fn update_index_container_last_order_reaches_call() {
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            let arr = [f(5), 0] w/ 1 <- { set f = Bar; 0 };
+            arr[0]
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let arr : Int[] = [f(5), 0] w/ 1 <- {
+                    f = Bar;
+                    0
+                };
+                arr[0]
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                let arr : Int[] = [Bar(5), 0] w/ 1 <- {
+                    f = Bar;
+                    0
+                };
+                arr[0]
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// Guard: a NON-logical compound-assign (`+=`) executes its RHS
+/// unconditionally at runtime, so the `set f = Bar` in `set acc += { .. }` DOES
+/// reach the later `f(5)` (resolving to `Bar`). This confirms the `AssignOp`
+/// match split did not accidentally route non-logical operators through the
+/// conditional fork/join arm.
+#[test]
+fn assignop_non_logical_rhs_set_reaches_call() {
+    check_rewrite(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            mutable f = Foo;
+            mutable acc = 0;
+            set acc += { set f = Bar; 1 };
+            f(5)
+        }
+        "#,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                mutable acc : Int = 0;
+                acc += {
+                    f = Bar;
+                    1
+                };
+                f(5)
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                mutable f : (Int -> Int) = Foo;
+                mutable acc : Int = 0;
+                acc += {
+                    f = Bar;
+                    1
+                };
+                Bar(5)
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+/// With a runtime-dynamic `or` condition, the fork/join produces a
+/// condition-tagged `Multi` lattice entry that flows through branch-split
+/// dispatch. Per DD-02 the `OrL` branches are swapped so dispatch is
+/// `if cond { Foo(5) } else { Bar(5) }`: when the condition is true the `or`
+/// short-circuits (RHS not run, `f` stays `Foo`); when false the RHS runs and
+/// `f = Bar`. Confirms the `OrL` branch ordering end-to-end with no
+/// `DynamicCallable`/`FixpointNotReached` regression.
+#[test]
+fn orl_runtime_dynamic_condition_branch_split_dispatch() {
+    check_rewrite_with_capabilities(
+        r#"
+        function Foo(x : Int) : Int { x + 1 }
+        function Bar(x : Int) : Int { x + 100 }
+        operation Main() : Int {
+            use q = Qubit();
+            mutable f = Foo;
+            let cond = MResetZ(q) == One;
+            let b = cond or { set f = Bar; false };
+            f(5)
+        }
+        "#,
+        TargetCapabilityFlags::Adaptive | TargetCapabilityFlags::IntegerComputations,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable f : (Int -> Int) = Foo;
+                let cond : Bool = MResetZ(q) == One;
+                let b : Bool = cond or {
+                    f = Bar;
+                    false
+                };
+                let _generated_ident_67 : Int = f(5);
+                __quantum__rt__qubit_release(q);
+                _generated_ident_67
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Foo(x : Int) : Int {
+                x + 1
+            }
+            function Bar(x : Int) : Int {
+                x + 100
+            }
+            operation Main() : Int {
+                let q : Qubit = __quantum__rt__qubit_allocate();
+                mutable f : (Int -> Int) = Foo;
+                let cond : Bool = MResetZ(q) == One;
+                let b : Bool = cond or {
+                    f = Bar;
+                    false
+                };
+                let _generated_ident_67 : Int = if cond {
+                    Foo(5)
+                } else {
+                    Bar(5)
+                };
+                __quantum__rt__qubit_release(q);
+                _generated_ident_67
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}

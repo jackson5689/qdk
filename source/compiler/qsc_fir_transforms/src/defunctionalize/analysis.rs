@@ -31,9 +31,9 @@ use super::types::{
 use crate::fir_builder::functored_specs;
 use qsc_data_structures::functors::FunctorApp;
 use qsc_fir::fir::{
-    BlockId, CallableImpl, ExprId, ExprKind, Field, FieldAssign, FieldPath, ItemId, ItemKind, Lit,
-    LocalVarId, Mutability, Package, PackageId, PackageLookup, PackageStore, PatId, PatKind, Res,
-    SpecImpl, StmtKind, StoreItemId, UnOp,
+    BinOp, BlockId, CallableImpl, ExprId, ExprKind, Field, FieldAssign, FieldPath, ItemId,
+    ItemKind, Lit, LocalVarId, Mutability, Package, PackageId, PackageLookup, PackageStore, PatId,
+    PatKind, Res, SpecImpl, StmtKind, StoreItemId, StringComponent, UnOp,
 };
 use qsc_fir::ty::Ty;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -192,6 +192,14 @@ fn extract_arrow_params_from_ty(
     }
 }
 
+/// Mutable context threaded through the ordered flow walk so each call site is
+/// recorded against the running [`LocalState`] as of its evaluation point.
+struct CallRecorder<'a> {
+    hof_params: &'a FxHashMap<StoreItemId, Vec<CallableParam>>,
+    call_sites: &'a mut Vec<CallSite>,
+    direct_call_sites: &'a mut Vec<DirectCallSite>,
+}
+
 /// Walks the bodies of all reachable callables in the target package and
 /// collects call sites where a HOF is invoked with a concrete callable
 /// argument.
@@ -212,8 +220,21 @@ fn collect_call_sites(
         }
         let item = package.get_item(store_id.item);
         if let ItemKind::Callable(decl) = &item.kind {
-            let locals =
-                build_callable_flow_state(package, store, &decl.implementation, package_id);
+            // Record call sites inline against the running state produced by the
+            // ordered flow walk, so each call resolves against its own program
+            // point rather than the callable's final whole-body state.
+            let mut recorder = CallRecorder {
+                hof_params,
+                call_sites: &mut call_sites,
+                direct_call_sites: &mut direct_call_sites,
+            };
+            let locals = build_callable_flow_state(
+                package,
+                store,
+                &decl.implementation,
+                package_id,
+                Some(&mut recorder),
+            );
 
             // Capture non-Bottom lattice entries, sorted by LocalVarId.
             let mut entries: Vec<(LocalVarId, CalleeLattice)> = locals
@@ -226,17 +247,6 @@ fn collect_call_sites(
             if !entries.is_empty() {
                 lattice_states.insert(store_id.item, entries);
             }
-
-            walk_callable_for_calls(
-                store,
-                package,
-                &decl.implementation,
-                hof_params,
-                &locals,
-                &mut call_sites,
-                &mut direct_call_sites,
-                package_id,
-            );
         }
     }
 
@@ -246,51 +256,22 @@ fn collect_call_sites(
             exprs: FxHashMap::default(),
             condition_substitutions: FxHashMap::default(),
         };
-        analyze_expr_flow(package, store, entry_expr_id, &mut locals, package_id);
-        crate::walk_utils::for_each_expr(package, entry_expr_id, &mut |expr_id, expr| {
-            inspect_call_expr(
-                store,
-                package,
-                expr_id,
-                expr,
-                hof_params,
-                &locals,
-                &mut call_sites,
-                &mut direct_call_sites,
-                package_id,
-            );
-        });
+        let mut recorder = CallRecorder {
+            hof_params,
+            call_sites: &mut call_sites,
+            direct_call_sites: &mut direct_call_sites,
+        };
+        analyze_expr_flow(
+            package,
+            store,
+            entry_expr_id,
+            &mut locals,
+            package_id,
+            Some(&mut recorder),
+        );
     }
 
     (call_sites, direct_call_sites, lattice_states)
-}
-
-/// Walks the specialisation bodies of a callable implementation looking for
-/// `ExprKind::Call` nodes whose callee is a known HOF.
-#[allow(clippy::too_many_arguments)]
-fn walk_callable_for_calls(
-    store: &PackageStore,
-    pkg: &Package,
-    callable_impl: &CallableImpl,
-    hof_params: &FxHashMap<StoreItemId, Vec<CallableParam>>,
-    locals: &LocalState,
-    call_sites: &mut Vec<CallSite>,
-    direct_call_sites: &mut Vec<DirectCallSite>,
-    package_id: PackageId,
-) {
-    crate::walk_utils::for_each_expr_in_callable_impl(pkg, callable_impl, &mut |expr_id, expr| {
-        inspect_call_expr(
-            store,
-            pkg,
-            expr_id,
-            expr,
-            hof_params,
-            locals,
-            call_sites,
-            direct_call_sites,
-            package_id,
-        );
-    });
 }
 
 /// Inspects a single expression for HOF call-site patterns.
@@ -821,7 +802,7 @@ fn resolve_callee(
                 exprs: locals.exprs.clone(),
                 condition_substitutions: locals.condition_substitutions.clone(),
             };
-            analyze_block_flow(pkg, store, *block_id, &mut block_state, package_id);
+            analyze_block_flow(pkg, store, *block_id, &mut block_state, package_id, None);
             let block_scoped_vars = if allow_scoped_capture_exprs {
                 let mut vars = scoped_capture_vars.clone();
                 collect_block_local_bindings(pkg, *block_id, &mut vars);
@@ -971,7 +952,7 @@ fn resolve_callee_projection(
                 exprs: locals.exprs.clone(),
                 condition_substitutions: locals.condition_substitutions.clone(),
             };
-            analyze_block_flow(pkg, store, *block_id, &mut block_state, package_id);
+            analyze_block_flow(pkg, store, *block_id, &mut block_state, package_id, None);
             let block_scoped_vars = if allow_scoped_capture_exprs {
                 let mut vars = scoped_capture_vars.clone();
                 collect_block_local_bindings(pkg, *block_id, &mut vars);
@@ -1208,7 +1189,7 @@ fn resolve_same_package_callable_return(
         args_expr_id,
         package_id,
     );
-    analyze_block_flow(pkg, store, body_block_id, &mut state, package_id);
+    analyze_block_flow(pkg, store, body_block_id, &mut state, package_id, None);
 
     let block = pkg.get_block(body_block_id);
     let Some(&stmt_id) = block.stmts.last() else {
@@ -1869,6 +1850,7 @@ fn build_callable_flow_state(
     store: &PackageStore,
     callable_impl: &CallableImpl,
     package_id: PackageId,
+    recorder: Option<&mut CallRecorder>,
 ) -> LocalState {
     let mut state = LocalState {
         callable: FxHashMap::default(),
@@ -1878,10 +1860,17 @@ fn build_callable_flow_state(
     match callable_impl {
         CallableImpl::Intrinsic => {}
         CallableImpl::Spec(spec_impl) => {
-            analyze_spec_flow(pkg, store, spec_impl, &mut state, package_id);
+            analyze_spec_flow(pkg, store, spec_impl, &mut state, package_id, recorder);
         }
         CallableImpl::SimulatableIntrinsic(spec_decl) => {
-            analyze_block_flow(pkg, store, spec_decl.block, &mut state, package_id);
+            analyze_block_flow(
+                pkg,
+                store,
+                spec_decl.block,
+                &mut state,
+                package_id,
+                recorder,
+            );
         }
     }
     state
@@ -1895,10 +1884,25 @@ fn analyze_spec_flow(
     spec_impl: &SpecImpl,
     state: &mut LocalState,
     package_id: PackageId,
+    mut recorder: Option<&mut CallRecorder>,
 ) {
-    analyze_block_flow(pkg, store, spec_impl.body.block, state, package_id);
+    analyze_block_flow(
+        pkg,
+        store,
+        spec_impl.body.block,
+        state,
+        package_id,
+        recorder.as_deref_mut(),
+    );
     for spec in functored_specs(spec_impl) {
-        analyze_block_flow(pkg, store, spec.block, state, package_id);
+        analyze_block_flow(
+            pkg,
+            store,
+            spec.block,
+            state,
+            package_id,
+            recorder.as_deref_mut(),
+        );
     }
 }
 
@@ -1910,11 +1914,19 @@ fn analyze_block_flow(
     block_id: BlockId,
     state: &mut LocalState,
     package_id: PackageId,
+    mut recorder: Option<&mut CallRecorder>,
 ) {
     let block = pkg.get_block(block_id);
     for &stmt_id in &block.stmts {
         let stmt = pkg.get_stmt(stmt_id);
-        analyze_stmt_flow(pkg, store, &stmt.kind, state, package_id);
+        analyze_stmt_flow(
+            pkg,
+            store,
+            &stmt.kind,
+            state,
+            package_id,
+            recorder.as_deref_mut(),
+        );
     }
 }
 
@@ -1927,6 +1939,7 @@ fn analyze_stmt_flow(
     kind: &StmtKind,
     state: &mut LocalState,
     package_id: PackageId,
+    recorder: Option<&mut CallRecorder>,
 ) {
     match kind {
         StmtKind::Local(Mutability::Immutable, pat_id, init_expr_id) => {
@@ -1934,14 +1947,14 @@ fn analyze_stmt_flow(
             collect_bindings_from_pat(pkg, *pat_id, *init_expr_id, &mut state.exprs);
             // For callable-typed bindings, resolve and store in lattice.
             bind_callable_pat(pkg, store, state, *pat_id, *init_expr_id, package_id);
-            analyze_expr_flow(pkg, store, *init_expr_id, state, package_id);
+            analyze_expr_flow(pkg, store, *init_expr_id, state, package_id, recorder);
         }
         StmtKind::Local(Mutability::Mutable, pat_id, init_expr_id) => {
             bind_callable_pat(pkg, store, state, *pat_id, *init_expr_id, package_id);
-            analyze_expr_flow(pkg, store, *init_expr_id, state, package_id);
+            analyze_expr_flow(pkg, store, *init_expr_id, state, package_id, recorder);
         }
         StmtKind::Expr(e) | StmtKind::Semi(e) => {
-            analyze_expr_flow(pkg, store, *e, state, package_id);
+            analyze_expr_flow(pkg, store, *e, state, package_id, recorder);
         }
         StmtKind::Item(_) => {}
     }
@@ -2139,16 +2152,29 @@ fn bind_callable_pats_from_indexed_array(
 
 /// Walks an expression for control-flow structures that affect reaching
 /// definitions: assignments, blocks, conditionals, and loops.
+#[allow(clippy::too_many_lines)]
 fn analyze_expr_flow(
     pkg: &Package,
     store: &PackageStore,
     expr_id: ExprId,
     state: &mut LocalState,
     package_id: PackageId,
+    mut recorder: Option<&mut CallRecorder>,
 ) {
     let expr = pkg.get_expr(expr_id);
     match &expr.kind {
         ExprKind::Assign(lhs_id, rhs_id) => {
+            // Recurse into the RHS first (in evaluation order) so any nested
+            // call or `set` is recorded against the running state, THEN apply
+            // this assignment's own lattice update.
+            analyze_expr_flow(
+                pkg,
+                store,
+                *rhs_id,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
             let lhs = pkg.get_expr(*lhs_id);
             if let ExprKind::Var(Res::Local(var), _) = &lhs.kind
                 && state.callable.contains_key(var)
@@ -2167,18 +2193,46 @@ fn analyze_expr_flow(
             }
         }
         ExprKind::Block(block_id) => {
-            analyze_block_flow(pkg, store, *block_id, state, package_id);
+            analyze_block_flow(
+                pkg,
+                store,
+                *block_id,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
         }
         ExprKind::If(cond, body, otherwise) => {
-            analyze_expr_flow(pkg, store, *cond, state, package_id);
+            analyze_expr_flow(
+                pkg,
+                store,
+                *cond,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
             // Fork: save callable state before branches.
             let pre_if = state.callable.clone();
-            analyze_expr_flow(pkg, store, *body, state, package_id);
+            analyze_expr_flow(
+                pkg,
+                store,
+                *body,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
             let true_state = state.callable.clone();
             // Restore pre-if state and analyze false branch.
             state.callable = pre_if;
             if let Some(else_expr) = otherwise {
-                analyze_expr_flow(pkg, store, *else_expr, state, package_id);
+                analyze_expr_flow(
+                    pkg,
+                    store,
+                    *else_expr,
+                    state,
+                    package_id,
+                    recorder.as_deref_mut(),
+                );
             }
             // Join: merge true and false branch states per variable,
             // tagging entries with the condition for branch splitting.
@@ -2186,7 +2240,14 @@ fn analyze_expr_flow(
             state.callable = join_callable_states_with_condition(&true_state, &false_state, *cond);
         }
         ExprKind::While(cond, block_id) => {
-            analyze_expr_flow(pkg, store, *cond, state, package_id);
+            analyze_expr_flow(
+                pkg,
+                store,
+                *cond,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
             // Conservative: mark all mutable callable vars assigned inside
             // the loop body as Dynamic.
             let assigned = collect_assigned_vars_in_block(pkg, *block_id);
@@ -2199,12 +2260,176 @@ fn analyze_expr_flow(
             // callable entries to their pre-loop values, but keep NEW entries
             // added by loop-body analysis (loop-local immutable bindings).
             let pre_loop_callable = state.callable.clone();
-            analyze_block_flow(pkg, store, *block_id, state, package_id);
+            analyze_block_flow(
+                pkg,
+                store,
+                *block_id,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
             for (var, lattice) in pre_loop_callable {
                 state.callable.insert(var, lattice);
             }
         }
-        _ => {}
+        // Operand-position variants: recurse into every nested expression in
+        // evaluation order (mirroring `walk_utils::walk_children`) so that a
+        // `set` hidden in an operand block updates `state.callable` before any
+        // later statement or call is analyzed.
+        ExprKind::Array(exprs) | ExprKind::ArrayLit(exprs) | ExprKind::Tuple(exprs) => {
+            for &e in exprs {
+                analyze_expr_flow(pkg, store, e, state, package_id, recorder.as_deref_mut());
+            }
+        }
+        // Short-circuit logical operators (`and`/`or`, including the compound
+        // `and=`/`or=` forms): the RHS executes only when the LHS does not
+        // short-circuit, so a `set` hidden in the RHS must be applied
+        // CONDITIONALLY. Mirror the If-arm fork/join: recurse the LHS (always
+        // evaluated), fork the lattice, recurse the RHS on the running state,
+        // then join the after-RHS and pre-RHS states tagged with the LHS
+        // condition so branch-split dispatch can reconstruct the runtime choice.
+        ExprKind::BinOp(BinOp::AndL, cond, rhs) | ExprKind::AssignOp(BinOp::AndL, cond, rhs) => {
+            analyze_expr_flow(
+                pkg,
+                store,
+                *cond,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
+            let pre_rhs = state.callable.clone();
+            analyze_expr_flow(pkg, store, *rhs, state, package_id, recorder.as_deref_mut());
+            let after_rhs = std::mem::take(&mut state.callable);
+            // `and`: RHS runs when the condition is true.
+            state.callable = join_callable_states_with_condition(&after_rhs, &pre_rhs, *cond);
+        }
+        ExprKind::BinOp(BinOp::OrL, cond, rhs) | ExprKind::AssignOp(BinOp::OrL, cond, rhs) => {
+            analyze_expr_flow(
+                pkg,
+                store,
+                *cond,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
+            let pre_rhs = state.callable.clone();
+            analyze_expr_flow(pkg, store, *rhs, state, package_id, recorder.as_deref_mut());
+            let after_rhs = std::mem::take(&mut state.callable);
+            // `or`: RHS runs when the condition is FALSE. Swap branches so the
+            // reused condition `ExprId` dispatches as `if cond { orig } else { rhs }`.
+            state.callable = join_callable_states_with_condition(&pre_rhs, &after_rhs, *cond);
+        }
+        // Replace-then-record variants: runtime evaluates the replace operand
+        // before the record/container operand (mirroring `rebuild_expr`'s
+        // `AssignField`/`UpdateField`).
+        ExprKind::AssignField(record, _, replace) | ExprKind::UpdateField(record, _, replace) => {
+            analyze_expr_flow(
+                pkg,
+                store,
+                *replace,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
+            analyze_expr_flow(
+                pkg,
+                store,
+                *record,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
+        }
+        // Indexed assignment variants: runtime evaluates index, then replace,
+        // then the container LAST (mirroring `rebuild_expr`'s
+        // `AssignIndex`/`UpdateIndex`). The container is a store target; it is
+        // recursed last for nested call discovery without mutating the lattice
+        // before the index/replace operands.
+        ExprKind::AssignIndex(container, index, replace)
+        | ExprKind::UpdateIndex(container, index, replace) => {
+            analyze_expr_flow(
+                pkg,
+                store,
+                *index,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
+            analyze_expr_flow(
+                pkg,
+                store,
+                *replace,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
+            analyze_expr_flow(
+                pkg,
+                store,
+                *container,
+                state,
+                package_id,
+                recorder.as_deref_mut(),
+            );
+        }
+        ExprKind::ArrayRepeat(a, b)
+        | ExprKind::AssignOp(_, a, b)
+        | ExprKind::BinOp(_, a, b)
+        | ExprKind::Call(a, b)
+        | ExprKind::Index(a, b) => {
+            analyze_expr_flow(pkg, store, *a, state, package_id, recorder.as_deref_mut());
+            analyze_expr_flow(pkg, store, *b, state, package_id, recorder.as_deref_mut());
+        }
+        ExprKind::Fail(e) | ExprKind::Field(e, _) | ExprKind::Return(e) | ExprKind::UnOp(_, e) => {
+            analyze_expr_flow(pkg, store, *e, state, package_id, recorder.as_deref_mut());
+        }
+        ExprKind::Range(start, step, end) => {
+            for e in [start, step, end].into_iter().flatten() {
+                analyze_expr_flow(pkg, store, *e, state, package_id, recorder.as_deref_mut());
+            }
+        }
+        ExprKind::Struct(_, copy, fields) => {
+            if let Some(c) = copy {
+                analyze_expr_flow(pkg, store, *c, state, package_id, recorder.as_deref_mut());
+            }
+            for fa in fields {
+                analyze_expr_flow(
+                    pkg,
+                    store,
+                    fa.value,
+                    state,
+                    package_id,
+                    recorder.as_deref_mut(),
+                );
+            }
+        }
+        ExprKind::String(components) => {
+            for component in components {
+                if let StringComponent::Expr(e) = component {
+                    analyze_expr_flow(pkg, store, *e, state, package_id, recorder.as_deref_mut());
+                }
+            }
+        }
+        // Leaves: no nested expressions to analyze.
+        ExprKind::Closure(_, _) | ExprKind::Hole | ExprKind::Lit(_) | ExprKind::Var(_, _) => {}
+    }
+
+    // Post-order: record this expression against the running state. This is a
+    // no-op for non-`Call` expressions, so visiting every node exactly once
+    // resolves each call site against the state as of its evaluation point
+    // (operands, including any `set`, are visited before the call node).
+    if let Some(rec) = recorder {
+        inspect_call_expr(
+            store,
+            pkg,
+            expr_id,
+            expr,
+            rec.hof_params,
+            state,
+            rec.call_sites,
+            rec.direct_call_sites,
+            package_id,
+        );
     }
 }
 
@@ -2260,27 +2485,18 @@ fn collect_assigned_vars_block(pkg: &Package, block_id: BlockId, vars: &mut Vec<
 }
 
 /// Collects every `LocalVarId` assigned within an expression subtree,
-/// recursing through nested blocks, conditionals, and loops.
+/// recursing through every nested expression via the exhaustive
+/// [`crate::walk_utils::for_each_expr`] walker so that `set` statements
+/// hidden in operand-position blocks are observed.
 fn collect_assigned_vars_expr(pkg: &Package, expr_id: ExprId, vars: &mut Vec<LocalVarId>) {
-    let expr = pkg.get_expr(expr_id);
-    match &expr.kind {
-        ExprKind::Assign(lhs_id, _) => {
+    crate::walk_utils::for_each_expr(pkg, expr_id, &mut |_id, expr| {
+        if let ExprKind::Assign(lhs_id, _) = &expr.kind {
             let lhs = pkg.get_expr(*lhs_id);
             if let ExprKind::Var(Res::Local(var), _) = &lhs.kind {
                 vars.push(*var);
             }
         }
-        ExprKind::Block(block_id) | ExprKind::While(_, block_id) => {
-            collect_assigned_vars_block(pkg, *block_id, vars);
-        }
-        ExprKind::If(_, body, otherwise) => {
-            collect_assigned_vars_expr(pkg, *body, vars);
-            if let Some(e) = otherwise {
-                collect_assigned_vars_expr(pkg, *e, vars);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Extracts bindings from a pattern. For `Bind(ident)` patterns, records

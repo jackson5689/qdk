@@ -44,6 +44,8 @@ fn analysis_apply_operation_power_ca_consumer() {
               site: callee=H:Ctl, default
               site: callee=H:CtlAdj, default
             lattice states:
+              callable Main:
+                2: Single(U:Body)
               callable ApplyOperationPowerCA<(Qubit)[], AdjCtl>:
                 3: Dynamic
                 8: Dynamic

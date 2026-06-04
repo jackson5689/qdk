@@ -46,7 +46,9 @@ use crate::fir_builder::{
 };
 use crate::reachability::collect_reachable_from_entry;
 use crate::tuple_destructuring::{normalize_tuple_copy_assignment, normalize_tuple_destructuring};
-use crate::walk_utils::{collect_expr_ids_in_local_callables, collect_uses_in_block};
+use crate::walk_utils::{
+    collect_expr_ids_in_local_callables, collect_uses_in_block, for_each_expr_in_block,
+};
 use qsc_data_structures::span::Span;
 use qsc_fir::assigner::Assigner;
 use qsc_fir::fir::{
@@ -249,21 +251,45 @@ fn find_binds_in_pat(
     }
 }
 
-/// Finds all `StmtKind::Local(_, pat, _)` in a block where `pat` is
-/// `PatKind::Bind(ident)` with a non-empty `Ty::Tuple(elems)`.
+/// Finds all `StmtKind::Local(_, pat, _)` bindings reachable from a block where
+/// `pat` is `PatKind::Bind(ident)` with a non-empty `Ty::Tuple(elems)`.
+///
+/// Candidate collection is driven by the exhaustive [`for_each_expr_in_block`]
+/// walker so that every nested block is reached — including blocks in operand
+/// position (e.g. `{ let t = (1, 2); t.0 } + { ... }`) and blocks inside `If` /
+/// `While` conditions. Each block's `StmtKind::Local` patterns are processed
+/// exactly once: the root block directly, and every nested block when its
+/// `ExprKind::Block` (or `ExprKind::While` body) node is visited during the
+/// walk.
 fn find_tuple_bindings_in_block(
     store: &PackageStore,
     package_id: PackageId,
     block_id: BlockId,
 ) -> Vec<TupleBinding> {
     let mut bindings = Vec::new();
-    find_tuple_bindings_recursive(store, package_id, block_id, &mut bindings);
+    // Collect the root block's own `Local` patterns; the walker below only
+    // visits the block's expressions, not the block node itself.
+    collect_block_local_binds(store, package_id, block_id, &mut bindings);
+    let package = store.get(package_id);
+    for_each_expr_in_block(package, block_id, &mut |_expr_id, expr| {
+        // `Block` and `While` are the only `ExprKind` variants that hold a
+        // block directly; `If` bodies are themselves `Block` expressions, so
+        // they are reached through the `Block` arm. Each block is visited
+        // exactly once, so its `Local` patterns are collected exactly once.
+        match &expr.kind {
+            ExprKind::Block(nested_block_id) | ExprKind::While(_, nested_block_id) => {
+                collect_block_local_binds(store, package_id, *nested_block_id, &mut bindings);
+            }
+            _ => {}
+        }
+    });
     bindings
 }
 
-/// Walks a block (recursively through nested statements and expressions)
-/// collecting every candidate tuple-typed binding into `bindings`.
-fn find_tuple_bindings_recursive(
+/// Collects candidate tuple-typed bindings from a single block's
+/// `StmtKind::Local` patterns, without descending into nested blocks (the
+/// caller's [`for_each_expr_in_block`] walk handles expression descent).
+fn collect_block_local_binds(
     store: &PackageStore,
     package_id: PackageId,
     block_id: BlockId,
@@ -273,41 +299,9 @@ fn find_tuple_bindings_recursive(
     let block = package.get_block(block_id);
     for &stmt_id in &block.stmts {
         let stmt = package.get_stmt(stmt_id);
-        match &stmt.kind {
-            StmtKind::Local(_, pat_id, expr_id) => {
-                find_binds_in_pat(store, package_id, *pat_id, bindings);
-                // Recurse into nested blocks in the RHS expression.
-                find_tuple_bindings_in_expr_id(store, package_id, *expr_id, bindings);
-            }
-            StmtKind::Expr(e) | StmtKind::Semi(e) => {
-                find_tuple_bindings_in_expr_id(store, package_id, *e, bindings);
-            }
-            StmtKind::Item(_) => {}
+        if let StmtKind::Local(_, pat_id, _) = &stmt.kind {
+            find_binds_in_pat(store, package_id, *pat_id, bindings);
         }
-    }
-}
-
-/// Descends into an expression subtree collecting candidate bindings from
-/// nested blocks, conditionals, while-loops, and match-like constructs.
-fn find_tuple_bindings_in_expr_id(
-    store: &PackageStore,
-    package_id: PackageId,
-    expr_id: ExprId,
-    bindings: &mut Vec<TupleBinding>,
-) {
-    let package = store.get(package_id);
-    let expr = package.get_expr(expr_id);
-    match &expr.kind {
-        ExprKind::Block(block_id) | ExprKind::While(_, block_id) => {
-            find_tuple_bindings_recursive(store, package_id, *block_id, bindings);
-        }
-        ExprKind::If(_, body, otherwise) => {
-            find_tuple_bindings_in_expr_id(store, package_id, *body, bindings);
-            if let Some(e) = otherwise {
-                find_tuple_bindings_in_expr_id(store, package_id, *e, bindings);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -578,21 +572,36 @@ fn replace_expr_in_expr(expr: &mut Expr, old_expr_id: ExprId, new_expr_id: ExprI
         ExprKind::While(cond, _) => {
             replace_expr_id(cond, old_expr_id, new_expr_id);
         }
+        // No direct child `ExprId` edges to patch. This function only rewrites
+        // the `ExprId`s a node stores in its own `ExprKind`; it does not recurse
+        // (the caller `replace_expr_references` visits every expr and every
+        // block's statements of the callable independently). `Block` stores a
+        // `BlockId`, and a `Block`'s child expressions live in its `Stmt` nodes,
+        // which are patched by the sibling `replace_expr_in_stmt`. `Closure`
+        // stores a `LocalItemId`, and `Hole`/`Lit`/`Var` are leaves.
         ExprKind::Block(_)
         | ExprKind::Closure(_, _)
         | ExprKind::Hole
         | ExprKind::Lit(_)
+        | ExprKind::Var(_, _) => {}
+        // Dead child-bearing variants. These are kept as an explicit arm — rather
+        // than folded into the leaf arm above — so that if a future change makes
+        // any of them reachable here, this becomes a visible prompt to patch
+        // their child edges instead of silently dropping them.
+        //
         // `Struct` is dead PostTupleDecompose: `check_expr_udt_erase_invariants`
         // panics on `Struct`, enforced PostTupleDecompose.
-        | ExprKind::Struct(_, _, _)
+        //
         // `AssignField`/`UpdateField` are dead PostUdtErase: `udt_erase` lowers
         // every `Field::Path` form to `Assign(record, Tuple)`, and these nodes
         // never carry any other field kind in reachable code (`Prim` is
         // read-only, `Err` is error-recovery). `check_expr_udt_erase_invariants`
         // panics on `Field::Path` in either, enforced PostUdtErase.
+        #[allow(clippy::match_same_arms)]
+        // Kept separate from the leaf arm on purpose; see comment.
+        ExprKind::Struct(_, _, _)
         | ExprKind::AssignField(_, _, _)
-        | ExprKind::UpdateField(_, _, _)
-        | ExprKind::Var(_, _) => {}
+        | ExprKind::UpdateField(_, _, _) => {}
     }
 }
 

@@ -10,6 +10,7 @@ use crate::{
         alloc_expr_stmt, alloc_if_expr, alloc_local_var, alloc_local_var_expr, alloc_not_expr,
         alloc_semi_stmt, alloc_unit_expr,
     },
+    walk_utils::for_each_expr,
 };
 use qsc_data_structures::span::Span;
 use qsc_fir::{
@@ -496,6 +497,23 @@ fn transform_while_stmt(
     );
 }
 
+/// Lowers `while`-with-return loops nested anywhere inside `expr_id`.
+///
+/// The enclosing statement was routed here by
+/// [`transform_block_stmts_with_flags`] because it contains at least one
+/// `while`-with-return (detected by [`contains_return_in_while_expr`]). This
+/// walker must reach *every* such loop in the statement — including ones in
+/// operand position (e.g. a `Call` argument) or inside a `Local` binding's
+/// initializer — so no raw `Return` survives to trip `check_no_returns`.
+///
+/// The traversal mirrors the exhaustive sibling [`replace_returns_in_expr`]:
+/// the `While` arm performs the loop rewrite (flag-guarded condition + return
+/// replacement in the body), and every other child-bearing `ExprKind`
+/// recurses into its children via [`transform_while_in_child`]. That helper
+/// guards each descent with [`expr_contains_while_with_return`] so it only
+/// enters subtrees that actually contain a `while`-with-return, keeping the
+/// rewrite additive: subtrees with no such loop are left byte-identical.
+#[allow(clippy::too_many_lines)]
 fn transform_while_in_expr(
     package: &mut Package,
     assigner: &mut Assigner,
@@ -554,38 +572,143 @@ fn transform_while_in_expr(
             let stmts = package.get_block(*block_id).stmts.clone();
             for &stmt_id in &stmts {
                 let inner_expr_id = match &package.get_stmt(stmt_id).kind {
-                    StmtKind::Expr(e) | StmtKind::Semi(e) => *e,
-                    _ => continue,
+                    StmtKind::Expr(e) | StmtKind::Semi(e) | StmtKind::Local(_, _, e) => *e,
+                    StmtKind::Item(_) => continue,
                 };
-                if contains_return_in_while_expr(package, inner_expr_id) {
-                    transform_while_in_expr(
-                        package,
-                        assigner,
-                        inner_expr_id,
-                        flag_context,
-                        arrow_default_cache,
-                    );
-                }
-            }
-        }
-        ExprKind::If(_, then_id, else_opt) => {
-            if contains_return_in_while_expr(package, *then_id) {
-                transform_while_in_expr(
+                transform_while_in_child(
                     package,
                     assigner,
-                    *then_id,
+                    inner_expr_id,
                     flag_context,
                     arrow_default_cache,
                 );
             }
-            if let Some(e) = *else_opt
-                && contains_return_in_while_expr(package, e)
-            {
-                transform_while_in_expr(package, assigner, e, flag_context, arrow_default_cache);
+        }
+        ExprKind::If(cond_id, then_id, else_opt) => {
+            let cond_id = *cond_id;
+            let then_id = *then_id;
+            let else_opt = *else_opt;
+            transform_while_in_child(
+                package,
+                assigner,
+                cond_id,
+                flag_context,
+                arrow_default_cache,
+            );
+            transform_while_in_child(
+                package,
+                assigner,
+                then_id,
+                flag_context,
+                arrow_default_cache,
+            );
+            if let Some(e) = else_opt {
+                transform_while_in_child(package, assigner, e, flag_context, arrow_default_cache);
             }
         }
-        _ => {}
+        ExprKind::Array(exprs) | ExprKind::ArrayLit(exprs) | ExprKind::Tuple(exprs) => {
+            let ids: Vec<ExprId> = exprs.clone();
+            for e in ids {
+                transform_while_in_child(package, assigner, e, flag_context, arrow_default_cache);
+            }
+        }
+        ExprKind::ArrayRepeat(a, b)
+        | ExprKind::Assign(a, b)
+        | ExprKind::AssignOp(_, a, b)
+        | ExprKind::BinOp(_, a, b)
+        | ExprKind::Call(a, b)
+        | ExprKind::Index(a, b)
+        | ExprKind::AssignField(a, _, b)
+        | ExprKind::UpdateField(a, _, b) => {
+            let (a_id, b_id) = (*a, *b);
+            transform_while_in_child(package, assigner, a_id, flag_context, arrow_default_cache);
+            transform_while_in_child(package, assigner, b_id, flag_context, arrow_default_cache);
+        }
+        ExprKind::AssignIndex(a, b, c) | ExprKind::UpdateIndex(a, b, c) => {
+            let (a_id, b_id, c_id) = (*a, *b, *c);
+            transform_while_in_child(package, assigner, a_id, flag_context, arrow_default_cache);
+            transform_while_in_child(package, assigner, b_id, flag_context, arrow_default_cache);
+            transform_while_in_child(package, assigner, c_id, flag_context, arrow_default_cache);
+        }
+        ExprKind::Fail(e) | ExprKind::Field(e, _) | ExprKind::UnOp(_, e) | ExprKind::Return(e) => {
+            let sub = *e;
+            transform_while_in_child(package, assigner, sub, flag_context, arrow_default_cache);
+        }
+        ExprKind::Range(start, step, end) => {
+            let ids: Vec<ExprId> = [start, step, end].into_iter().flatten().copied().collect();
+            for e in ids {
+                transform_while_in_child(package, assigner, e, flag_context, arrow_default_cache);
+            }
+        }
+        ExprKind::Struct(_, copy, fields) => {
+            let copy_id = *copy;
+            let field_ids: Vec<ExprId> = fields.iter().map(|fa| fa.value).collect();
+            if let Some(c) = copy_id {
+                transform_while_in_child(package, assigner, c, flag_context, arrow_default_cache);
+            }
+            for e in field_ids {
+                transform_while_in_child(package, assigner, e, flag_context, arrow_default_cache);
+            }
+        }
+        ExprKind::String(components) => {
+            let ids: Vec<ExprId> = components
+                .iter()
+                .filter_map(|c| match c {
+                    qsc_fir::fir::StringComponent::Expr(e) => Some(*e),
+                    qsc_fir::fir::StringComponent::Lit(_) => None,
+                })
+                .collect();
+            for e in ids {
+                transform_while_in_child(package, assigner, e, flag_context, arrow_default_cache);
+            }
+        }
+        ExprKind::Closure(_, _) | ExprKind::Hole | ExprKind::Lit(_) | ExprKind::Var(_, _) => {}
     }
+}
+
+/// Guarded recursion helper for [`transform_while_in_expr`]: descends into
+/// `child_id` only when it contains a `while`-with-return, so subtrees with
+/// no such loop are never visited or mutated (preserving prior behavior).
+fn transform_while_in_child(
+    package: &mut Package,
+    assigner: &mut Assigner,
+    child_id: ExprId,
+    flag_context: &FlagContext<'_>,
+    arrow_default_cache: &mut ArrowDefaultCache,
+) {
+    if expr_contains_while_with_return(package, child_id) {
+        transform_while_in_expr(
+            package,
+            assigner,
+            child_id,
+            flag_context,
+            arrow_default_cache,
+        );
+    }
+}
+
+/// Exhaustive predicate: does `expr_id`'s subtree contain a `while` loop whose
+/// condition or body holds a `Return`?
+///
+/// Unlike the narrow [`contains_return_in_while_expr`] (which only looks
+/// through `While`/`Block`/`If` spines and feeds the dispatcher's routing
+/// flag), this walks every child via [`for_each_expr`] — reaching loops in
+/// operand position and inside `Local` initializers. It is used solely as the
+/// recursion guard for [`transform_while_in_child`] so the exhaustive
+/// transform descends into exactly those subtrees, leaving the dispatcher's
+/// detection (and thus existing routing/snapshots) unchanged. Closure bodies
+/// are not traversed, matching the transform's scope.
+fn expr_contains_while_with_return(package: &Package, expr_id: ExprId) -> bool {
+    let mut found = false;
+    for_each_expr(package, expr_id, &mut |_id, expr| {
+        if let ExprKind::While(cond_id, body_id) = &expr.kind
+            && (contains_return_in_block(package, *body_id)
+                || contains_return_in_expr(package, *cond_id))
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 fn replace_returns_in_block(

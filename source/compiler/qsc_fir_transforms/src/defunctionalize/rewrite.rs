@@ -1364,8 +1364,13 @@ fn find_var_tuple_field_path_in_block(
     None
 }
 
-/// Descends into nested expressions (blocks, conditionals, loops) to find
-/// the tuple field path of a local variable binding.
+/// Descends into nested expressions to find the tuple field path of a local
+/// variable binding.
+///
+/// Exhaustive over every `ExprKind` that holds nested expressions (mirroring
+/// [`find_local_init_expr_in_expr`]) so a tuple-pattern dispatch binding in an
+/// operand-position block (for example `let z = { let (_, callee, _) = arr[i];
+/// callee(q) } + 1`) is still found, rather than dropped by a wildcard arm.
 fn find_var_tuple_field_path_in_expr(
     package: &Package,
     expr_id: ExprId,
@@ -1373,15 +1378,61 @@ fn find_var_tuple_field_path_in_expr(
 ) -> Option<Vec<usize>> {
     let expr = package.get_expr(expr_id);
     match &expr.kind {
-        ExprKind::Block(block_id) | ExprKind::While(_, block_id) => {
+        ExprKind::Array(exprs) | ExprKind::ArrayLit(exprs) | ExprKind::Tuple(exprs) => exprs
+            .iter()
+            .find_map(|&expr_id| find_var_tuple_field_path_in_expr(package, expr_id, local_var)),
+        ExprKind::ArrayRepeat(lhs, rhs)
+        | ExprKind::Assign(lhs, rhs)
+        | ExprKind::AssignOp(_, lhs, rhs)
+        | ExprKind::BinOp(_, lhs, rhs)
+        | ExprKind::Call(lhs, rhs)
+        | ExprKind::Index(lhs, rhs)
+        | ExprKind::AssignField(lhs, _, rhs)
+        | ExprKind::UpdateField(lhs, _, rhs) => {
+            find_var_tuple_field_path_in_expr(package, *lhs, local_var)
+                .or_else(|| find_var_tuple_field_path_in_expr(package, *rhs, local_var))
+        }
+        ExprKind::AssignIndex(a, b, c) | ExprKind::UpdateIndex(a, b, c) => {
+            find_var_tuple_field_path_in_expr(package, *a, local_var)
+                .or_else(|| find_var_tuple_field_path_in_expr(package, *b, local_var))
+                .or_else(|| find_var_tuple_field_path_in_expr(package, *c, local_var))
+        }
+        ExprKind::Block(block_id) => {
             find_var_tuple_field_path_in_block(package, *block_id, local_var)
         }
-        ExprKind::If(_, body, otherwise) => {
-            find_var_tuple_field_path_in_expr(package, *body, local_var).or_else(|| {
-                otherwise.and_then(|e| find_var_tuple_field_path_in_expr(package, e, local_var))
-            })
+        ExprKind::Fail(inner)
+        | ExprKind::Field(inner, _)
+        | ExprKind::Return(inner)
+        | ExprKind::UnOp(_, inner) => find_var_tuple_field_path_in_expr(package, *inner, local_var),
+        ExprKind::If(cond, body, otherwise) => {
+            find_var_tuple_field_path_in_expr(package, *cond, local_var)
+                .or_else(|| find_var_tuple_field_path_in_expr(package, *body, local_var))
+                .or_else(|| {
+                    otherwise.and_then(|e| find_var_tuple_field_path_in_expr(package, e, local_var))
+                })
         }
-        _ => None,
+        ExprKind::Range(start, step, end) => start
+            .and_then(|e| find_var_tuple_field_path_in_expr(package, e, local_var))
+            .or_else(|| step.and_then(|e| find_var_tuple_field_path_in_expr(package, e, local_var)))
+            .or_else(|| end.and_then(|e| find_var_tuple_field_path_in_expr(package, e, local_var))),
+        ExprKind::String(components) => components.iter().find_map(|component| match component {
+            qsc_fir::fir::StringComponent::Expr(expr_id) => {
+                find_var_tuple_field_path_in_expr(package, *expr_id, local_var)
+            }
+            qsc_fir::fir::StringComponent::Lit(_) => None,
+        }),
+        ExprKind::Struct(_, copy, fields) => copy
+            .and_then(|e| find_var_tuple_field_path_in_expr(package, e, local_var))
+            .or_else(|| {
+                fields.iter().find_map(|field| {
+                    find_var_tuple_field_path_in_expr(package, field.value, local_var)
+                })
+            }),
+        ExprKind::While(cond, block_id) => {
+            find_var_tuple_field_path_in_expr(package, *cond, local_var)
+                .or_else(|| find_var_tuple_field_path_in_block(package, *block_id, local_var))
+        }
+        ExprKind::Closure(_, _) | ExprKind::Hole | ExprKind::Lit(_) | ExprKind::Var(_, _) => None,
     }
 }
 
