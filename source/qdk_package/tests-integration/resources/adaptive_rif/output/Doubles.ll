@@ -22,143 +22,143 @@ block_1:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   br label %block_2
 block_2:
-  %var_77 = phi double [0.0, %block_0], [1.0, %block_1]
+  %var_85 = phi double [0.0, %block_0], [1.0, %block_1]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 1 to %Result*))
   %var_5 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 1 to %Result*))
   br i1 %var_5, label %block_3, label %block_4
 block_3:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_7 = fadd double %var_77, 1.0
+  %var_7 = fadd double %var_85, 1.0
   %var_8 = fmul double %var_7, 1.0
   %var_9 = fsub double %var_8, 1.0
   %var_10 = fdiv double %var_9, 1.0
   %var_11 = fadd double %var_10, 1.0
   br label %block_4
 block_4:
-  %var_78 = phi double [%var_77, %block_2], [%var_11, %block_3]
+  %var_86 = phi double [%var_85, %block_2], [%var_11, %block_3]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 2 to %Result*))
   %var_12 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 2 to %Result*))
   br i1 %var_12, label %block_5, label %block_6
 block_5:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_14 = fadd double %var_78, 1.0
+  %var_14 = fadd double %var_86, 1.0
   %var_15 = fmul double %var_14, 1.0
   %var_16 = fsub double %var_15, 1.0
   %var_17 = fdiv double %var_16, 1.0
   %var_18 = fadd double %var_17, 1.0
   br label %block_6
 block_6:
-  %var_79 = phi double [%var_78, %block_4], [%var_18, %block_5]
+  %var_87 = phi double [%var_86, %block_4], [%var_18, %block_5]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 3 to %Result*))
   %var_19 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 3 to %Result*))
   br i1 %var_19, label %block_7, label %block_8
 block_7:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_21 = fadd double %var_79, 1.0
+  %var_21 = fadd double %var_87, 1.0
   %var_22 = fmul double %var_21, 1.0
   %var_23 = fsub double %var_22, 1.0
   %var_24 = fdiv double %var_23, 1.0
   %var_25 = fadd double %var_24, 1.0
   br label %block_8
 block_8:
-  %var_80 = phi double [%var_79, %block_6], [%var_25, %block_7]
+  %var_88 = phi double [%var_87, %block_6], [%var_25, %block_7]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 4 to %Result*))
   %var_26 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 4 to %Result*))
   br i1 %var_26, label %block_9, label %block_10
 block_9:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_28 = fadd double %var_80, 1.0
+  %var_28 = fadd double %var_88, 1.0
   %var_29 = fmul double %var_28, 1.0
   %var_30 = fsub double %var_29, 1.0
   %var_31 = fdiv double %var_30, 1.0
   %var_32 = fadd double %var_31, 1.0
   br label %block_10
 block_10:
-  %var_81 = phi double [%var_80, %block_8], [%var_32, %block_9]
+  %var_89 = phi double [%var_88, %block_8], [%var_32, %block_9]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 5 to %Result*))
   %var_33 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 5 to %Result*))
   br i1 %var_33, label %block_11, label %block_12
 block_11:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_35 = fadd double %var_81, 1.0
+  %var_35 = fadd double %var_89, 1.0
   %var_36 = fmul double %var_35, 1.0
   %var_37 = fsub double %var_36, 1.0
   %var_38 = fdiv double %var_37, 1.0
   %var_39 = fadd double %var_38, 1.0
   br label %block_12
 block_12:
-  %var_82 = phi double [%var_81, %block_10], [%var_39, %block_11]
+  %var_90 = phi double [%var_89, %block_10], [%var_39, %block_11]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 6 to %Result*))
   %var_40 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 6 to %Result*))
   br i1 %var_40, label %block_13, label %block_14
 block_13:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_42 = fadd double %var_82, 1.0
+  %var_42 = fadd double %var_90, 1.0
   %var_43 = fmul double %var_42, 1.0
   %var_44 = fsub double %var_43, 1.0
   %var_45 = fdiv double %var_44, 1.0
   %var_46 = fadd double %var_45, 1.0
   br label %block_14
 block_14:
-  %var_83 = phi double [%var_82, %block_12], [%var_46, %block_13]
+  %var_91 = phi double [%var_90, %block_12], [%var_46, %block_13]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 7 to %Result*))
   %var_47 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 7 to %Result*))
   br i1 %var_47, label %block_15, label %block_16
 block_15:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_49 = fadd double %var_83, 1.0
+  %var_49 = fadd double %var_91, 1.0
   %var_50 = fmul double %var_49, 1.0
   %var_51 = fsub double %var_50, 1.0
   %var_52 = fdiv double %var_51, 1.0
   %var_53 = fadd double %var_52, 1.0
   br label %block_16
 block_16:
-  %var_84 = phi double [%var_83, %block_14], [%var_53, %block_15]
+  %var_92 = phi double [%var_91, %block_14], [%var_53, %block_15]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 8 to %Result*))
   %var_54 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 8 to %Result*))
   br i1 %var_54, label %block_17, label %block_18
 block_17:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_56 = fadd double %var_84, 1.0
+  %var_56 = fadd double %var_92, 1.0
   %var_57 = fmul double %var_56, 1.0
   %var_58 = fsub double %var_57, 1.0
   %var_59 = fdiv double %var_58, 1.0
   %var_60 = fadd double %var_59, 1.0
   br label %block_18
 block_18:
-  %var_85 = phi double [%var_84, %block_16], [%var_60, %block_17]
+  %var_93 = phi double [%var_92, %block_16], [%var_60, %block_17]
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
   call void @__quantum__qis__m__body(%Qubit* inttoptr (i64 0 to %Qubit*), %Result* inttoptr (i64 9 to %Result*))
   %var_61 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 9 to %Result*))
   br i1 %var_61, label %block_19, label %block_20
 block_19:
   call void @__quantum__qis__x__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_63 = fadd double %var_85, 1.0
+  %var_63 = fadd double %var_93, 1.0
   %var_64 = fmul double %var_63, 1.0
   %var_65 = fsub double %var_64, 1.0
   %var_66 = fdiv double %var_65, 1.0
   %var_67 = fadd double %var_66, 1.0
   br label %block_20
 block_20:
-  %var_86 = phi double [%var_85, %block_18], [%var_67, %block_19]
+  %var_94 = phi double [%var_93, %block_18], [%var_67, %block_19]
   call void @__quantum__qis__reset__body(%Qubit* inttoptr (i64 0 to %Qubit*))
-  %var_68 = fptosi double %var_86 to i64
+  %var_68 = fptosi double %var_94 to i64
   %var_70 = sitofp i64 %var_68 to double
-  %var_72 = fcmp ogt double %var_86, 5.0
-  %var_73 = fcmp olt double %var_86, 5.0
-  %var_74 = fcmp oge double %var_86, 10.0
-  %var_75 = fcmp oeq double %var_86, 10.0
-  %var_76 = fcmp one double %var_86, 10.0
+  %var_72 = fcmp ogt double %var_94, 5.0
+  %var_73 = fcmp olt double %var_94, 5.0
+  %var_74 = fcmp oge double %var_94, 10.0
+  %var_75 = fcmp oeq double %var_94, 10.0
+  %var_76 = fcmp one double %var_94, 10.0
   call void @__quantum__rt__tuple_record_output(i64 8, i8* getelementptr inbounds ([4 x i8], [4 x i8]* @0, i64 0, i64 0))
-  call void @__quantum__rt__double_record_output(double %var_86, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @1, i64 0, i64 0))
+  call void @__quantum__rt__double_record_output(double %var_94, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @1, i64 0, i64 0))
   call void @__quantum__rt__bool_record_output(i1 %var_72, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @2, i64 0, i64 0))
   call void @__quantum__rt__bool_record_output(i1 %var_73, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @3, i64 0, i64 0))
   call void @__quantum__rt__bool_record_output(i1 %var_74, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @4, i64 0, i64 0))

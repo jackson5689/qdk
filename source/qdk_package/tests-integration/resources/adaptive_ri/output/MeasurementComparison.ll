@@ -30,12 +30,12 @@ block_1:
 block_2:
   br label %block_3
 block_3:
-  %var_11 = phi i1 [false, %block_1], [true, %block_2]
+  %var_15 = phi i1 [false, %block_1], [true, %block_2]
   call void @__quantum__rt__tuple_record_output(i64 4, i8* getelementptr inbounds ([4 x i8], [4 x i8]* @0, i64 0, i64 0))
   call void @__quantum__rt__bool_record_output(i1 %var_1, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @1, i64 0, i64 0))
   call void @__quantum__rt__bool_record_output(i1 %var_4, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @2, i64 0, i64 0))
   call void @__quantum__rt__bool_record_output(i1 %var_7, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @3, i64 0, i64 0))
-  call void @__quantum__rt__bool_record_output(i1 %var_11, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @4, i64 0, i64 0))
+  call void @__quantum__rt__bool_record_output(i1 %var_15, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @4, i64 0, i64 0))
   ret i64 0
 }
 
