@@ -51,7 +51,6 @@ use crate::fir_builder::{
     alloc_local_var_expr, decompose_binding_to_leaves, functored_specs, reachable_local_callables,
 };
 use crate::reachability::collect_reachable_from_entry;
-use crate::tuple_destructuring::normalize_tuple_destructuring;
 use crate::walk_utils::{
     ParamUse, classify_uses_in_block, collect_expr_ids_in_entry_and_local_callables,
     collect_expr_ids_in_local_callables, for_each_expr, for_each_expr_in_callable_impl,
@@ -143,8 +142,6 @@ pub(crate) fn promote_to_fixed_point(
 ) -> bool {
     let mut changed = false;
     loop {
-        changed |= normalize_tuple_destructuring(store, package_id, assigner);
-
         let candidates = find_promotion_candidates(store, package_id);
         if candidates.is_empty() {
             break;

@@ -3080,3 +3080,139 @@ fn build_leaf_tuple_interior_whole_tuple_read_preserves_values() {
             }",
     );
 }
+
+#[test]
+fn whole_tuple_copy_assignment_is_decomposed() {
+    // `set x = y;` copies the whole tuple value `y` into `x`. The copy-assignment
+    // normalization rewrites the bare `Var` RHS into a projection tuple
+    // `set x = (y::0, y::1);`, after which tuple-decompose splits the assignment
+    // into per-element copies and scalar-replaces both `x` and `y`. No `(Int, Int)`
+    // tuple local survives.
+    check_before_after_to(
+        "function Main() : Unit { mutable x = (1, 2); let y = (3, 4); x = y; }",
+        PipelineStage::TupleDecompose2,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Main() : Unit {
+                mutable (x_0 : Int, x_1 : Int) = (1, 2);
+                let (y_0 : Int, y_1 : Int) = (3, 4);
+                x_0 = y_0;
+                x_1 = y_1;
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Main() : Unit {
+                mutable (x_0 : Int, x_1 : Int) = (1, 2);
+                let (y_0 : Int, y_1 : Int) = (3, 4);
+                x_0 = y_0;
+                x_1 = y_1;
+            }
+            // entry
+            Main()
+        "#]], // snapshot populated by UPDATE_EXPECT=1
+    );
+}
+
+#[test]
+fn whole_tuple_copy_assignment_preserves_evaluated_values() {
+    // Semantic-equivalence guard against cross-wired element copies: distinct
+    // place-valued elements make every position observable. With y = (3, 4) the
+    // copy `set x = y;` must yield x.0 = 3, x.1 = 4, so the result is
+    // 3 * 10 + 4 = 34. A swapped-index copy bug would change the number.
+    check_semantic_equivalence(
+        "@EntryPoint()
+            function Main() : Int {
+                mutable x = (0, 0);
+                let y = (3, 4);
+                x = y;
+                let (a, b) = x;
+                a * 10 + b
+            }",
+    );
+}
+
+#[test]
+fn whole_tuple_copy_assignment_partial_decompose_with_whole_use() {
+    // The source `y` is also returned as a whole value, so it is not field-only
+    // and cannot be scalar-replaced. The assignment target `x` still decomposes:
+    // its `set x = y;` is normalized to `set x = (y::0, y::1);` and split into
+    // per-element copies, while `y` survives as a whole tuple reconstructed from
+    // its surviving binding.
+    check_semantic_equivalence(
+        "function Copy() : (Int, Int) {
+                mutable x = (0, 0);
+                let y = (5, 6);
+                x = y;
+                let _ = y;
+                x
+            }
+            @EntryPoint()
+            function Main() : Int {
+                let (a, b) = Copy();
+                a * 10 + b
+            }",
+    );
+}
+
+#[test]
+fn nested_whole_tuple_copy_assignment_preserves_values() {
+    // A nested copy `set x = y;` where both are `(Int, (Int, Int))` fully
+    // decomposes to scalar leaves across the fixed point. The interesting part
+    // is that the inner copy is *regenerated* mid-loop: round 1 normalizes the
+    // top level to `set x = (y::0, y::1)` and tuple-decompose splits it into
+    // `set x_0 = y::0; set x_1 = y::1` while scalar-replacing `y`, which rewrites
+    // `y::1` into the bare `Var(y_1)`. That leaves a fresh `set x_1 = y_1`
+    // whole-tuple Var-to-Var copy, which the *next* round re-normalizes and
+    // decomposes. This is why copy-assignment normalization must run every
+    // fixed-point iteration rather than once up front.
+    check_before_after_to(
+        "function Main() : Unit { mutable x = (0, (0, 0)); let y = (7, (8, 9)); x = y; }",
+        PipelineStage::TupleDecompose2,
+        &expect![[r#"
+            BEFORE:
+            // namespace test
+            function Main() : Unit {
+                mutable (x_0 : Int, (x_1_0 : Int, x_1_1 : Int)) = (0, (0, 0));
+                let (y_0 : Int, (y_1_0 : Int, y_1_1 : Int)) = (7, (8, 9));
+                x_0 = y_0;
+                x_1_0 = y_1_0;
+                x_1_1 = y_1_1;
+            }
+            // entry
+            Main()
+
+            AFTER:
+            // namespace test
+            function Main() : Unit {
+                mutable (x_0 : Int, (x_1_0 : Int, x_1_1 : Int)) = (0, (0, 0));
+                let (y_0 : Int, (y_1_0 : Int, y_1_1 : Int)) = (7, (8, 9));
+                x_0 = y_0;
+                x_1_0 = y_1_0;
+                x_1_1 = y_1_1;
+            }
+            // entry
+            Main()
+        "#]],
+    );
+}
+
+#[test]
+fn nested_whole_tuple_copy_assignment_preserves_evaluated_values() {
+    // Value guard for the nested copy: with y = (7, (8, 9)) the element-wise
+    // copy must yield 7 * 100 + 8 * 10 + 9 = 789. A cross-wired leaf copy would
+    // change the number.
+    check_semantic_equivalence(
+        "@EntryPoint()
+            function Main() : Int {
+                mutable x = (0, (0, 0));
+                let y = (7, (8, 9));
+                x = y;
+                let (a, (b, c)) = x;
+                a * 100 + b * 10 + c
+            }",
+    );
+}

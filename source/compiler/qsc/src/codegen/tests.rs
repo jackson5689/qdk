@@ -866,9 +866,9 @@ fn explicit_return_tuple_keeps_dynamic_integer_output() {
                 use q = Qubit();
                 mutable a = 0;
                 if MResetZ(q) == Zero {
-                    set a = 1;
+                    a = 1;
                 } else {
-                    set a = 2;
+                    a = 2;
                 }
 
                 use p = Qubit();
@@ -902,11 +902,11 @@ fn explicit_return_tuple_keeps_dynamic_integer_output() {
         block_2:
           br label %block_3
         block_3:
-          %var_6 = phi i64 [1, %block_1], [2, %block_2]
+          %var_8 = phi i64 [1, %block_1], [2, %block_2]
           call void @__quantum__qis__mresetz__body(%Qubit* inttoptr (i64 1 to %Qubit*), %Result* inttoptr (i64 1 to %Result*))
           %var_4 = call i1 @__quantum__rt__read_result(%Result* inttoptr (i64 1 to %Result*))
           call void @__quantum__rt__tuple_record_output(i64 2, i8* getelementptr inbounds ([4 x i8], [4 x i8]* @0, i64 0, i64 0))
-          call void @__quantum__rt__int_record_output(i64 %var_6, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @1, i64 0, i64 0))
+          call void @__quantum__rt__int_record_output(i64 %var_8, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @1, i64 0, i64 0))
           call void @__quantum__rt__bool_record_output(i1 %var_4, i8* getelementptr inbounds ([6 x i8], [6 x i8]* @2, i64 0, i64 0))
           ret i64 0
         }

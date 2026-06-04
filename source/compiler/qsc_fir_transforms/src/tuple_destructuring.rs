@@ -1,16 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Tuple-destructuring normalization — rewrites body-local tuple-destructuring
-//! `let`s into positional field projections so a whole-value source local's
+//! Tuple whole-value normalization — rewrites body-local tuple uses that read
+//! a whole tuple value into positional field projections, so the source local's
 //! only uses become field accesses.
 //!
-//! This runs at the top of each iteration of both fixed-point loops that
-//! consume its output: [`crate::tuple_decompose::tuple_decompose`] and
-//! [`crate::arg_promote::promote_to_fixed_point`]. By turning `let (a, b) =
-//! src;` into `let a = src::0; let b = src::1;`, it exposes input parameters as
-//! promotion candidates and makes non-parameter source locals field-only so
-//! tuple-decompose can scalar-replace them.
+//! Two whole-value shapes are normalized:
+//! - **Destructuring `let`s** ([`normalize_tuple_destructuring`]): `let (a, b)
+//!   = src;` becomes `let a = src::0; let b = src::1;`.
+//! - **Whole-tuple copy-assignments** ([`normalize_tuple_copy_assignment`]):
+//!   `set x = y;` becomes `set x = (y::0, y::1);`.
+//!
+//! Both run at the top of each iteration of both fixed-point loops that consume
+//! their output: [`crate::tuple_decompose::tuple_decompose`] and
+//! [`crate::arg_promote::promote_to_fixed_point`]. By exposing whole-value reads
+//! as field projections, they expose input parameters as promotion candidates
+//! and make source locals field-only so tuple-decompose can scalar-replace them.
 //!
 //! Synthesized expressions use [`crate::EMPTY_EXEC_RANGE`];
 //! [`crate::exec_graph_rebuild`] rebuilds exec graphs later.
@@ -159,6 +164,134 @@ pub(crate) fn normalize_tuple_destructuring(
     let package = store.get_mut(package_id);
     for rewrite in rewrites {
         apply_destructure_rewrite(package, assigner, &rewrite);
+    }
+    true
+}
+
+/// Normalizes whole-tuple copy-assignments `set x = y;` (where `y` is a bare
+/// whole-value tuple local) into a tuple-literal of positional projections
+/// `set x = (y::0, y::1, ...);`.
+///
+/// A `Var`-to-`Var` whole-tuple copy reads `y` as a whole value and writes `x`
+/// as a whole value, so neither local is field-only and [`crate::tuple_decompose`]
+/// leaves both intact. Rewriting the RHS into an explicit projection tuple
+/// makes the assignment match the decomposable shape the downstream passes
+/// already handle:
+/// - `x`'s use becomes `Assign(Var(x), Tuple(..))`, which tuple-decompose
+///   splits into per-element `set x_i = y::i;`, and
+/// - `y`'s only uses become field projections, so tuple-decompose can
+///   scalar-replace it too.
+///
+/// This is the whole-tuple-assignment counterpart to
+/// [`normalize_tuple_destructuring`]. Q# tuples are immutable values with copy
+/// semantics, so splitting one whole-tuple copy into element-wise copies of a
+/// pure `Var` read is observably identical to the original.
+///
+/// Only a bare `Var(Local)` right-hand side of tuple type is rewritten; a
+/// `Call`, `Tuple` literal, or any other RHS is left untouched (a tuple literal
+/// is already in decomposable shape, and a non-`Var` RHS could carry side
+/// effects that element-wise projection would duplicate).
+///
+/// One projection per top-level element is emitted; deeper nesting is peeled by
+/// subsequent fixed-point rounds, matching the destructuring design.
+///
+/// Runs at the top of each iteration of both the
+/// [`crate::tuple_decompose::tuple_decompose`] and
+/// [`crate::arg_promote::promote_to_fixed_point`] loops, scoped to reachable
+/// local callable bodies.
+///
+/// # Returns
+///
+/// `true` if any copy-assignment rewrite was applied; `false` otherwise.
+///
+/// # Mutations
+/// - Overwrites the RHS `Var` `Expr` node in place with a projection `Tuple`,
+///   so the enclosing `Assign` keeps referencing the same `ExprId`.
+/// - Allocates fresh per-element base `Var` and `Field` `Expr` nodes (with
+///   `EMPTY_EXEC_RANGE`) through `assigner`.
+pub(crate) fn normalize_tuple_copy_assignment(
+    store: &mut PackageStore,
+    package_id: PackageId,
+    assigner: &mut Assigner,
+) -> bool {
+    let reachable = collect_reachable_from_entry(store, package_id);
+    let package = store.get(package_id);
+    let local_item_ids: Vec<LocalItemId> =
+        reachable_local_callables(package, package_id, &reachable)
+            .map(|(id, _)| id)
+            .collect();
+
+    // Collected as `(rhs_expr_id, source_local, element_types)` under a shared
+    // borrow, then applied below. `rhs_expr_id` is the RHS `Var` node of the
+    // `Assign`, overwritten in place so the enclosing `Assign` is untouched.
+    let mut rewrites: Vec<(ExprId, LocalVarId, Vec<Ty>)> = Vec::new();
+    for item_id in local_item_ids {
+        let item = package.get_item(item_id);
+        let ItemKind::Callable(_) = &item.kind else {
+            continue;
+        };
+
+        for block_id in collect_all_block_ids_in_callable(package, item_id) {
+            let block = package.get_block(block_id);
+            for &stmt_id in &block.stmts {
+                let stmt = package.get_stmt(stmt_id);
+                let StmtKind::Semi(expr_id) = &stmt.kind else {
+                    continue;
+                };
+                let ExprKind::Assign(lhs_id, rhs_id) = &package.get_expr(*expr_id).kind else {
+                    continue;
+                };
+                // The assignment target must be a whole-value local (not a
+                // field/index place), so the split per-element assignments
+                // target the decomposed scalar locals directly.
+                let ExprKind::Var(Res::Local(_), _) = &package.get_expr(*lhs_id).kind else {
+                    continue;
+                };
+                // Only normalize a bare whole-value `Var(Local)` RHS of tuple
+                // type. A tuple literal is already decomposable; any other RHS
+                // (call, ...) could duplicate side effects under projection.
+                let rhs = package.get_expr(*rhs_id);
+                let ExprKind::Var(Res::Local(source_local), _) = &rhs.kind else {
+                    continue;
+                };
+                let Ty::Tuple(elems) = &rhs.ty else {
+                    continue;
+                };
+                if elems.is_empty() {
+                    continue;
+                }
+                rewrites.push((*rhs_id, *source_local, elems.clone()));
+            }
+        }
+    }
+
+    if rewrites.is_empty() {
+        return false;
+    }
+
+    let package = store.get_mut(package_id);
+    for (rhs_id, source_local, elem_types) in rewrites {
+        let tuple_ty = Ty::Tuple(elem_types.clone());
+        let elem_ids: Vec<ExprId> = elem_types
+            .iter()
+            .enumerate()
+            .map(|(i, leaf_ty)| {
+                create_local_projection_path(
+                    package,
+                    assigner,
+                    source_local,
+                    &tuple_ty,
+                    leaf_ty,
+                    &[i],
+                )
+            })
+            .collect();
+        // Overwrite the RHS `Var` node in place; its tuple type is unchanged.
+        let rhs = package
+            .exprs
+            .get_mut(rhs_id)
+            .expect("rhs expr should exist");
+        rhs.kind = ExprKind::Tuple(elem_ids);
     }
     true
 }

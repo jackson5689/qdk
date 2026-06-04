@@ -1070,8 +1070,11 @@ fn mutable_tuple_literal_reassignment_decomposes() {
 }
 
 #[test]
-fn mutable_tuple_var_reassignment_no_decompose() {
-    // `set x = other` is NOT a tuple-literal RHS, so `x` is NOT decomposed.
+fn mutable_tuple_var_reassignment_decomposes() {
+    // `set x = other` copies a whole tuple local. Copy-assignment normalization
+    // rewrites the bare `Var` RHS into a projection tuple `set x = (other::0,
+    // other::1)`, so both `x` and `other` become field-only and decompose into
+    // scalars, splitting the assignment into per-element copies.
     let source = "struct Pair { A : Int, B : Int }
             function Main() : Int {
                 let other = new Pair { A = 5, B = 6 };
@@ -1083,9 +1086,9 @@ fn mutable_tuple_var_reassignment_no_decompose() {
     check(
         source,
         &expect![[r#"
-                Callable Main: input=Tuple()
-                  local: Bind(other: (Int, Int))
-                  local: mutable Bind(x: (Int, Int))"#]],
+            Callable Main: input=Tuple()
+              local: Tuple(Bind(other_0: Int), Bind(other_1: Int))
+              local: mutable Tuple(Bind(x_0: Int), Bind(x_1: Int))"#]],
     );
     check_before_after_tuple_decompose(
         source,
@@ -1106,10 +1109,11 @@ fn mutable_tuple_var_reassignment_no_decompose() {
             // namespace test
             newtype Pair = (Int, Int);
             function Main() : Int {
-                let other : (Int, Int) = (5, 6);
-                mutable x : (Int, Int) = (1, 2);
-                x = other;
-                x::Item < 0 >
+                let (other_0 : Int, other_1 : Int) = (5, 6);
+                mutable (x_0 : Int, x_1 : Int) = (1, 2);
+                x_0 = other_0;
+                x_1 = other_1;
+                x_0
             }
             // entry
             Main()
