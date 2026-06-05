@@ -145,7 +145,6 @@ impl ExecGraphBuilder {
 }
 
 pub struct Lowerer {
-    nodes: IndexMap<hir::NodeId, fir::NodeId>,
     locals: IndexMap<hir::NodeId, fir::LocalVarId>,
     exprs: IndexMap<ExprId, Expr>,
     pats: IndexMap<PatId, Pat>,
@@ -166,7 +165,6 @@ impl Lowerer {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            nodes: IndexMap::new(),
             locals: IndexMap::new(),
             exprs: IndexMap::new(),
             pats: IndexMap::new(),
@@ -354,7 +352,6 @@ impl Lowerer {
         self.assigner.stash_local();
         let locals = self.locals.drain().collect::<Vec<_>>();
 
-        let id = self.lower_id(decl.id);
         let kind = lower_callable_kind(decl.kind);
         let name = self.lower_ident(&decl.name);
         let input = self.lower_pat(&decl.input);
@@ -392,7 +389,6 @@ impl Lowerer {
         }
 
         fir::CallableDecl {
-            id,
             span: decl.span,
             kind,
             name,
@@ -412,7 +408,6 @@ impl Lowerer {
         let input = pat.as_ref().map(|p| self.lower_spec_decl_pat(p));
         let block = self.lower_block(block);
         fir::SpecDecl {
-            id: self.lower_id(decl.id),
             span: decl.span,
             block,
             input,
@@ -837,7 +832,6 @@ impl Lowerer {
 
     fn lower_field_assign(&mut self, field_assign: &hir::FieldAssign) -> fir::FieldAssign {
         fir::FieldAssign {
-            id: self.lower_id(field_assign.id),
             span: field_assign.span,
             field: lower_field(&field_assign.field),
             value: self.lower_expr(&field_assign.value),
@@ -878,14 +872,6 @@ impl Lowerer {
         };
         self.pats.insert(id, pat);
         id
-    }
-
-    fn lower_id(&mut self, id: hir::NodeId) -> fir::NodeId {
-        self.nodes.get(id).copied().unwrap_or_else(|| {
-            let new_id = self.assigner.next_node();
-            self.nodes.insert(id, new_id);
-            new_id
-        })
     }
 
     fn lower_local_id(&mut self, id: hir::NodeId) -> fir::LocalVarId {

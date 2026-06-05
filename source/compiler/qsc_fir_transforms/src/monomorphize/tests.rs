@@ -5,8 +5,6 @@ use super::*;
 use expect_test::{Expect, expect};
 use indoc::indoc;
 use qsc_fir::assigner::Assigner;
-use qsc_fir::fir::NodeId;
-use rustc_hash::FxHashSet;
 
 /// Compiles Q# source, runs monomorphization, and snapshots all callables
 /// in the user package showing name, generic-param count, input type, and
@@ -1247,42 +1245,6 @@ fn mono_two_type_params() {
 }
 
 #[test]
-fn mono_specialized_callable_node_ids_do_not_collide_with_spec_nodes() {
-    let (mut store, pkg_id) = crate::test_utils::compile_to_fir(indoc! {r#"
-            operation ApplyCtl<'T>(x : 'T) : Unit is Ctl {
-                body ... { }
-                controlled (ctls, ...) { }
-            }
-            operation Main() : Unit {
-                ApplyCtl(42);
-            }
-        "#});
-    let mut assigner = Assigner::from_package(store.get(pkg_id));
-    monomorphize(&mut store, pkg_id, &mut assigner);
-
-    let package = store.get(pkg_id);
-    let mut seen = FxHashSet::default();
-    for item in package.items.values() {
-        let ItemKind::Callable(decl) = &item.kind else {
-            continue;
-        };
-        assert_node_id_is_unique(decl.id, &mut seen);
-        match &decl.implementation {
-            CallableImpl::Spec(spec_impl) => {
-                assert_node_id_is_unique(spec_impl.body.id, &mut seen);
-                for spec in crate::fir_builder::functored_specs(spec_impl) {
-                    assert_node_id_is_unique(spec.id, &mut seen);
-                }
-            }
-            CallableImpl::SimulatableIntrinsic(spec) => {
-                assert_node_id_is_unique(spec.id, &mut seen);
-            }
-            CallableImpl::Intrinsic => {}
-        }
-    }
-}
-
-#[test]
 #[should_panic(
     expected = "Non-intrinsic same-package callable has no monomorphized specialization"
 )]
@@ -1294,13 +1256,6 @@ fn mono_missing_same_package_specialization_panics() {
 
     let expr_ids: Vec<_> = store.get(pkg_id).exprs.iter().map(|(id, _)| id).collect();
     rewrite_call_sites(store.get_mut(pkg_id), pkg_id, &[], &expr_ids);
-}
-
-fn assert_node_id_is_unique(node_id: NodeId, seen: &mut FxHashSet<u32>) {
-    assert!(
-        seen.insert(u32::from(node_id)),
-        "NodeId {node_id:?} should be unique after monomorphization"
-    );
 }
 
 #[test]

@@ -411,7 +411,6 @@ fn create_specializations(
         let new_input = cloner.clone_input_pat(&body_pkg, decl_snapshot.input, &mut target_pkg);
         let new_impl =
             cloner.clone_callable_impl(&body_pkg, &decl_snapshot.implementation, &mut target_pkg);
-        let new_node_id = cloner.next_node();
 
         // Substitute Ty::Param / FunctorSet::Param in all cloned nodes.
         let arg_map = build_arg_map(&args);
@@ -421,7 +420,6 @@ fn create_specializations(
 
         let spec_name = mono_name(&decl_snapshot, &args);
         let spec_decl = CallableDecl {
-            id: new_node_id,
             span: decl_snapshot.span,
             kind: decl_snapshot.kind,
             name: Ident {

@@ -3,35 +3,40 @@
 
 //! FIR node-ID allocator.
 //!
-//! [`Assigner`] provides monotonically increasing IDs for every FIR arena type
-//! (`BlockId`, `StmtId`, `ExprId`, `PatId`, `LocalItemId`, `LocalVarId`,
-//! `NodeId`). IDs are **never reused or decremented**.
+//! [`Assigner`] hands out monotonically increasing IDs for each FIR ID type:
+//! `BlockId`, `ExprId`, `PatId`, `StmtId`, `LocalVarId`, and `LocalItemId`.
+//! Every `next_*()` returns the current value and advances the counter; IDs are
+//! **never reused or decremented**.
 //!
-//! # Append-only arena contract
+//! # Reseeding over an existing package
 //!
-//! FIR arenas (`Package.blocks`, `.stmts`, `.exprs`, `.pats`) are backed by
-//! `IndexMap<K, V>` which stores `Vec<Option<V>>`. FIR transform passes
-//! create new nodes via `Assigner::next_*()` and may mutate existing nodes
-//! in-place, but they **never remove entries** from the arenas. This means
-//! pre-transform nodes remain as populated-but-unreachable entries ("orphans")
-//! after transforms complete.
+//! [`Assigner::from_package`] advances every counter past the maximum ID
+//! already present in a lowered [`Package`], so transform passes that
+//! synthesize new nodes never collide with existing ones. Blocks, exprs, pats,
+//! stmts, and items are read from their arenas; local-var IDs have no arena and
+//! are recovered by scanning `PatKind::Bind` and local/closure `ExprKind`s. The
+//! `set_next_*()` methods expose the same per-counter reseeding directly.
 //!
-//! Any code that iterates a FIR arena directly (via `IndexMap::iter()`) will
-//! encounter orphan entries alongside live entries. Analyzers must either:
-//! - Filter to reachable nodes before processing (see `qsc_rca::common`), or
-//! - Tolerate orphan entries gracefully (e.g., in-place type mutations).
+//! `stash_local`/`reset_local` save and restore the local-var counter so each
+//! callable can number its locals from zero.
 //!
-//! The `gc_unreachable` pass in `qsc_fir_transforms` can tombstone orphan
-//! entries after the pipeline completes, making `iter()` skip them.
+//! # Append-only arenas
+//!
+//! Because IDs are never reused, FIR arena entries are append-only: rewrite
+//! passes add and mutate nodes but leave superseded ones behind as unreachable
+//! "orphans". Arena `iter()` skips empty/tombstoned (`None`) slots but not
+//! orphans, since an orphan is still a populated entry — just no longer
+//! reachable from any item or the package entry. The dedicated `gc_unreachable`
+//! pass in `qsc_fir_transforms` tombstones orphans (`Some` → `None`) so later
+//! `iter()` walks skip them; until it runs, code that iterates an arena
+//! directly must filter to reachable nodes itself (as in `qsc_rca::common`).
 
 use crate::fir::{
-    BlockId, CallableImpl, ExprId, ExprKind, LocalItemId, LocalVarId, NodeId, Package, PatId,
-    PatKind, Res, StmtId,
+    BlockId, ExprId, ExprKind, LocalItemId, LocalVarId, Package, PatId, PatKind, Res, StmtId,
 };
 
 #[derive(Debug)]
 pub struct Assigner {
-    next_node: NodeId,
     next_block: BlockId,
     next_expr: ExprId,
     next_pat: PatId,
@@ -45,7 +50,6 @@ impl Assigner {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            next_node: NodeId::FIRST,
             next_block: BlockId::default(),
             next_expr: ExprId::default(),
             next_pat: PatId::default(),
@@ -54,12 +58,6 @@ impl Assigner {
             stashed_local: LocalVarId::default(),
             next_item: LocalItemId::default(),
         }
-    }
-
-    pub fn next_node(&mut self) -> NodeId {
-        let id = self.next_node;
-        self.next_node = id.successor();
-        id
     }
 
     pub fn next_block(&mut self) -> BlockId {
@@ -96,10 +94,6 @@ impl Assigner {
         let id = self.next_item;
         self.next_item = id.successor();
         id
-    }
-
-    pub fn set_next_node(&mut self, id: NodeId) {
-        self.next_node = id;
     }
 
     pub fn set_next_block(&mut self, id: BlockId) {
@@ -166,17 +160,6 @@ impl Assigner {
             assigner.set_next_stmt(max.successor());
         }
 
-        // NodeId — scan callable and spec decls
-        let mut max_node: u32 = 0;
-        for item in package.items.values() {
-            if let crate::fir::ItemKind::Callable(decl) = &item.kind {
-                let decl_node: u32 = decl.id.into();
-                max_node = max_node.max(decl_node);
-                Self::max_node_from_impl(&decl.implementation, &mut max_node);
-            }
-        }
-        assigner.set_next_node(NodeId::from(max_node + 1));
-
         // LocalVarId — scan PatKind::Bind, ExprKind::Var(Res::Local),
         // ExprKind::Closure
         let mut max_local: u32 = 0;
@@ -207,27 +190,6 @@ impl Assigner {
         }
 
         assigner
-    }
-
-    fn max_node_from_impl(callable_impl: &CallableImpl, max_node: &mut u32) {
-        match callable_impl {
-            CallableImpl::Intrinsic => {}
-            CallableImpl::Spec(spec_impl) => {
-                let body_node: u32 = spec_impl.body.id.into();
-                *max_node = (*max_node).max(body_node);
-                for spec in [&spec_impl.adj, &spec_impl.ctl, &spec_impl.ctl_adj]
-                    .into_iter()
-                    .flatten()
-                {
-                    let n: u32 = spec.id.into();
-                    *max_node = (*max_node).max(n);
-                }
-            }
-            CallableImpl::SimulatableIntrinsic(spec) => {
-                let n: u32 = spec.id.into();
-                *max_node = (*max_node).max(n);
-            }
-        }
     }
 }
 

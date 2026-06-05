@@ -4148,14 +4148,14 @@ fn partial_eval_stmt_function_calls() {
                         Namespace (Ident 1 [51-55] "Test"): Item 1
                     Item 1 [62-100] (Internal):
                         Parent: 0
-                        Callable 0 [62-100] (function):
+                        Callable [62-100] (function):
                             name: Ident 0 [71-75] "Add1"
                             input: 1
                             output: Int
                             functors: empty set
                             implementation: Spec:
                                 SpecImpl:
-                                    body: SpecDecl 1 [62-100]: None 2
+                                    body: SpecDecl [62-100]: None 2
                                     adj: <none>
                                     ctl: <none>
                                     ctl-adj: <none>

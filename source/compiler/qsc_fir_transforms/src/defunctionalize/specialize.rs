@@ -35,8 +35,8 @@ use qsc_data_structures::span::Span;
 use qsc_fir::assigner::Assigner;
 use qsc_fir::fir::{
     CallableDecl, CallableImpl, Expr, ExprId, ExprKind, Field, FieldPath, Functor, Ident, Item,
-    ItemId, ItemKind, LocalItemId, LocalVarId, NodeId, Package, PackageId, PackageLookup,
-    PackageStore, Pat, PatId, PatKind, Res, UnOp, Visibility,
+    ItemId, ItemKind, LocalItemId, LocalVarId, Package, PackageId, PackageLookup, PackageStore,
+    Pat, PatId, PatKind, Res, UnOp, Visibility,
 };
 use qsc_fir::ty::{Arrow, Ty};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -426,7 +426,6 @@ fn specialize_one(
 
     let hof_name: Rc<str> = Rc::from(format!("{}{{{arg_label}}}", decl_snapshot.name.name));
     let mut new_decl = CallableDecl {
-        id: NodeId::from(0_u32),
         span: decl_snapshot.span,
         kind: decl_snapshot.kind,
         name: Ident {

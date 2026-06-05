@@ -10,8 +10,8 @@ use qsc_data_structures::index_map::IndexMap;
 use qsc_data_structures::span::Span;
 use qsc_fir::fir::{
     Block, CallableDecl, CallableImpl, CallableKind, ExecGraph, Expr, ExprKind, Field, FieldAssign,
-    FieldPath, Ident, Item, ItemId, LocalVarId, NodeId, PackageLookup, Pat, PatKind, SpecDecl,
-    SpecImpl, Stmt, StmtId, StmtKind, Visibility,
+    FieldPath, Ident, Item, ItemId, LocalVarId, PackageLookup, Pat, PatKind, SpecDecl, SpecImpl,
+    Stmt, StmtId, StmtKind, Visibility,
 };
 use qsc_fir::ty::{FunctorSet, FunctorSetValue, Prim, Udt, UdtDef, UdtDefKind, UdtField};
 use rustc_hash::FxHashMap;
@@ -187,7 +187,6 @@ fn insert_struct_callable_package(
                 udt_res,
                 None,
                 vec![FieldAssign {
-                    id: NodeId::from(0usize),
                     span: default_span(),
                     field: Field::Path(FieldPath { indices: vec![0] }),
                     value: value_expr_id,
@@ -231,7 +230,6 @@ fn insert_struct_callable_package(
             attrs: vec![],
             visibility: Visibility::Public,
             kind: ItemKind::Callable(Box::new(CallableDecl {
-                id: NodeId::from(1usize),
                 span: default_span(),
                 kind: CallableKind::Function,
                 name: make_ident(callable_name),
@@ -241,7 +239,6 @@ fn insert_struct_callable_package(
                 functors: FunctorSetValue::Empty,
                 implementation: CallableImpl::Spec(SpecImpl {
                     body: SpecDecl {
-                        id: NodeId::from(2usize),
                         span: default_span(),
                         block: block_id,
                         input: Some(input_pat_id),

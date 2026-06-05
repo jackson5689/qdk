@@ -17,8 +17,8 @@ use qsc_fir::{
     fir::{
         Block, BlockId, CallableDecl, CallableImpl, ExecGraph, ExecGraphDebugNode, ExecGraphNode,
         Expr, ExprId, ExprKind, FieldAssign, Ident, Item, ItemId, ItemKind, LocalItemId,
-        LocalVarId, NodeId, Package, Pat, PatId, PatKind, Res, SpecDecl, SpecImpl, Stmt, StmtId,
-        StmtKind, StringComponent,
+        LocalVarId, Package, Pat, PatId, PatKind, Res, SpecDecl, SpecImpl, Stmt, StmtId, StmtKind,
+        StringComponent,
     },
 };
 use rustc_hash::FxHashMap;
@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 /// Deep-clones FIR subtrees with full ID remapping.
 ///
-/// All package-global IDs (`BlockId`, `ExprId`, `PatId`, `StmtId`, `NodeId`)
+/// All package-global IDs (`BlockId`, `ExprId`, `PatId`, `StmtId`)
 /// are replaced with fresh values allocated from the internal `Assigner`.
 /// `LocalVarId`s are remapped per-clone to avoid collisions when the cloned
 /// body is placed into a different callable scope.
@@ -186,7 +186,6 @@ impl FirCloner {
         spec: &SpecDecl,
         target: &mut Package,
     ) -> SpecDecl {
-        let new_node = self.next_node();
         // Clone input BEFORE block so that `local_map` contains input
         // parameter mappings when body expressions are walked.
         let new_input = spec
@@ -195,7 +194,6 @@ impl FirCloner {
         let new_block = self.clone_block(source, spec.block, target);
         let new_exec_graph = self.remap_exec_graph(&spec.exec_graph);
         SpecDecl {
-            id: new_node,
             span: spec.span,
             block: new_block,
             input: new_input,
@@ -315,9 +313,7 @@ impl FirCloner {
                 self.local_map = saved_local_map;
                 self.next_local = saved_next_local;
 
-                let new_node = self.next_node();
                 ItemKind::Callable(Box::new(CallableDecl {
-                    id: new_node,
                     span: decl.span,
                     kind: decl.kind,
                     name: Ident {
@@ -534,10 +530,6 @@ impl FirCloner {
         self.assigner
     }
 
-    pub(crate) fn next_node(&mut self) -> NodeId {
-        self.assigner.next_node()
-    }
-
     pub(crate) fn alloc_local(&mut self, old: LocalVarId) -> LocalVarId {
         let new = LocalVarId::from(self.next_local);
         self.next_local += 1;
@@ -650,7 +642,6 @@ impl FirCloner {
                 let new_fields: Vec<FieldAssign> = fields
                     .iter()
                     .map(|fa| FieldAssign {
-                        id: self.assigner.next_node(),
                         span: fa.span,
                         field: fa.field.clone(),
                         value: self.clone_expr(source, fa.value, target),

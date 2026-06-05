@@ -682,7 +682,6 @@ fn synthesize_fail_callable(
     );
 
     let body_spec = qsc_fir::fir::SpecDecl {
-        id: assigner.next_node(),
         span: Span::default(),
         block: body_block,
         input: None,
@@ -698,7 +697,6 @@ fn synthesize_fail_callable(
     let new_item_id = assigner.next_item();
     let callable_name: Rc<str> = Rc::from(format!("__return_unify_fail_{new_item_id}"));
     let decl = CallableDecl {
-        id: assigner.next_node(),
         span: Span::default(),
         kind,
         name: Ident {
