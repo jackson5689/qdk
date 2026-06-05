@@ -11,10 +11,10 @@
 //! the end of `Analyzer::analyze_all` / `Analyzer::analyze_package` to catch
 //! skew regressions.
 
+use expect_test::expect;
 use qsc_data_structures::target::Profile;
 
-use super::{PackageStoreSearch, PipelineContext};
-use crate::{ComputeKind, ComputePropertiesLookup, ItemComputeProperties, ValueKind};
+use super::{PipelineContext, check_callable_compute_properties};
 
 /// Return-unify regression: after the return-unification pass rewrites a dynamic-scope
 /// `return` into a flag-based fallback, RCA must produce a coherent
@@ -26,7 +26,7 @@ use crate::{ComputeKind, ComputePropertiesLookup, ItemComputeProperties, ValueKi
 /// runs `assert_arity_consistency` on the user package. Reverting the
 /// arity-consistency invariant (or regressing the return-unify pass so arities diverge from
 /// `CallableImpl` input counts) would flip that implicit assertion into a skew
-/// panic before the explicit `ComputeKind` check below is reached.
+/// panic before the explicit snapshot assertion below is reached.
 #[test]
 fn flag_fallback_value_kind_after_dynamic_scope_return() {
     let source = r#"
@@ -48,26 +48,26 @@ fn flag_fallback_value_kind_after_dynamic_scope_return() {
 
     let context = PipelineContext::new(source, entry, Profile::AdaptiveRIF.into());
 
-    let dyn_return_id = context
-        .fir_store
-        .find_callable_id_by_name("DynReturn")
-        .expect("DynReturn callable should exist after pipeline lowering");
-
-    let item_props = context.get_compute_properties().get_item(dyn_return_id);
-    let ItemComputeProperties::Callable(callable_props) = item_props else {
-        panic!("DynReturn should be a callable item, got non-callable compute properties");
-    };
-
-    match callable_props.body.inherent {
-        ComputeKind::Dynamic { value_kind, .. } => {
-            assert_eq!(
-                value_kind,
-                ValueKind::Variable,
-                "DynReturn body should be classified as Dynamic/Variable after the flag-fallback rewrite",
-            );
-        }
-        ComputeKind::Static => {
-            panic!("DynReturn body should be Dynamic after measurement-driven return, got Static");
-        }
-    }
+    check_callable_compute_properties(
+        &context.fir_store,
+        context.get_compute_properties(),
+        "DynReturn",
+        &expect![[r#"
+            Callable: CallableComputeProperties:
+                body: ApplicationsGeneratorSet:
+                    inherent: Dynamic:
+                        runtime_features: RuntimeFeatureFlags(UseOfDynamicBool | UseOfDynamicInt | UseOfDynamicQubit | UseOfDynamicallySizedArray | MeasurementWithinDynamicScope | UseOfDynamicIndex | LoopWithDynamicCondition | UseOfDynamicResult)
+                        value_kind: Variable
+                    dynamic_param_applications:
+                        [0]: [Parameter Type Array] ArrayParamApplication:
+                            static_size: Dynamic:
+                                runtime_features: RuntimeFeatureFlags(UseOfDynamicBool | UseOfDynamicInt | UseOfDynamicQubit | UseOfDynamicArray | UseOfDynamicallySizedArray | MeasurementWithinDynamicScope | UseOfDynamicIndex | LoopWithDynamicCondition | UseOfDynamicResult)
+                                value_kind: Variable
+                            dynamic_size: Dynamic:
+                                runtime_features: RuntimeFeatureFlags(UseOfDynamicBool | UseOfDynamicInt | UseOfDynamicQubit | UseOfDynamicArray | UseOfDynamicallySizedArray | MeasurementWithinDynamicScope | UseOfDynamicIndex | LoopWithDynamicCondition | UseOfDynamicResult)
+                                value_kind: Variable
+                adj: <none>
+                ctl: <none>
+                ctl-adj: <none>"#]],
+    );
 }
