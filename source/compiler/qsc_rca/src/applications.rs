@@ -325,7 +325,7 @@ impl GeneratorSetsBuilder {
             );
             package_compute_properties
                 .blocks
-                .insert_if_absent(block_id, application_generator_set);
+                .insert(block_id, application_generator_set);
         }
 
         // Save an applications generator set for each statement using their compute properties.
@@ -352,7 +352,7 @@ impl GeneratorSetsBuilder {
             );
             package_compute_properties
                 .stmts
-                .insert_if_absent(stmt_id, application_generator_set);
+                .insert(stmt_id, application_generator_set);
         }
 
         // Save an applications generator set for each expression using their compute properties.
@@ -379,7 +379,7 @@ impl GeneratorSetsBuilder {
             );
             package_compute_properties
                 .exprs
-                .insert_if_absent(expr_id, application_generator_set);
+                .insert(expr_id, application_generator_set);
         }
 
         // Save the unresolved callee expressions.
