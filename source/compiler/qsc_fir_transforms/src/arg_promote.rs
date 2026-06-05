@@ -392,18 +392,18 @@ fn classify_uses_in_spec(
 /// it is, returns the expression ids of its standalone whole-value reads.
 ///
 /// Promotion is blocked when any use hard-blocks it. Otherwise the parameter is
-/// promotable when it has at least one field-access or decomposable use, which
-/// skips pure pass-through parameters (zero field uses) that gain nothing from
-/// flattening. The returned whole-value read sites are reconstructed during the
-/// body rewrite so they keep observing the original tuple value.
+/// promotable when it has at least one field-access use, which skips pure
+/// pass-through parameters (zero field uses) that gain nothing from flattening.
+/// The returned whole-value read sites are reconstructed during the body
+/// rewrite so they keep observing the original tuple value.
 fn param_is_promotable(uses: &[ParamUse]) -> Option<Vec<ExprId>> {
     let mut field = 0_usize;
     let mut whole_value_reads = Vec::new();
     for use_kind in uses {
         match use_kind {
             ParamUse::HardBlock => return None,
-            ParamUse::FieldAccess | ParamUse::Decomposable => field += 1,
             ParamUse::WholeValueRead(expr_id) => whole_value_reads.push(*expr_id),
+            ParamUse::FieldAccess => field += 1,
         }
     }
     (field >= 1).then_some(whole_value_reads)

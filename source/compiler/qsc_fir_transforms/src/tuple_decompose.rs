@@ -47,7 +47,7 @@ use crate::fir_builder::{
 use crate::reachability::collect_reachable_from_entry;
 use crate::tuple_destructuring::{normalize_tuple_copy_assignment, normalize_tuple_destructuring};
 use crate::walk_utils::{
-    collect_expr_ids_in_local_callables, collect_uses_in_block, for_each_expr_in_block,
+    UseClass, classify_block_use, collect_expr_ids_in_local_callables, for_each_expr_in_block,
 };
 use qsc_data_structures::span::Span;
 use qsc_fir::assigner::Assigner;
@@ -68,7 +68,7 @@ use crate::EMPTY_EXEC_RANGE;
 /// the pass decomposes the binding into one scalar local per
 /// element when **every** use of the binding falls into one of the
 /// shapes the in-pass classifier accepts (see
-/// [`crate::walk_utils::collect_uses_in_expr`]):
+/// [`crate::walk_utils::for_each_use_event`]):
 ///
 /// - `Field(Var(t), Path(..))` — a field projection out of the binding,
 ///   rewritten by [`rewrite_field_accesses`] into a direct
@@ -312,9 +312,7 @@ fn collect_block_local_binds(
 /// Returns `false` if `local_id` is used in any other context: passed as an
 /// argument, returned, captured by closure, assigned whole, etc.
 fn all_uses_are_field_access(package: &Package, block_id: BlockId, local_id: LocalVarId) -> bool {
-    let mut uses = Vec::new();
-    collect_uses_in_block(package, block_id, local_id, &mut uses);
-    uses.iter().all(|u| *u)
+    classify_block_use(package, block_id, local_id) != UseClass::GeneralUse
 }
 
 /// Decomposes a single tuple-decompose candidate in-place.

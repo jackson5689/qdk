@@ -44,16 +44,9 @@ fn field_only_access_classified_as_field_use() {
     let package = store.get(pkg_id);
     let block_id = find_callable_block(package, "Main");
     let local_id = find_local_var(package, "p");
-    let mut uses = Vec::new();
-    collect_uses_in_block(package, block_id, local_id, &mut uses);
-    // Both p.X and p.Y are field-only accesses.
-    expect![[r#"
-            [
-                true,
-                true,
-            ]
-        "#]]
-    .assert_debug_eq(&uses);
+    let class = classify_block_use(package, block_id, local_id);
+    // Both p.X and p.Y are field-only accesses; the aggregate is field-only.
+    assert_eq!(class, UseClass::FieldOnly);
 }
 
 #[test]
@@ -71,15 +64,9 @@ fn whole_value_use_as_function_argument() {
     let package = store.get(pkg_id);
     let block_id = find_callable_block(package, "Main");
     let local_id = find_local_var(package, "t");
-    let mut uses = Vec::new();
-    collect_uses_in_block(package, block_id, local_id, &mut uses);
-    // t is passed directly to Consume — whole-value use.
-    expect![[r#"
-            [
-                false,
-            ]
-        "#]]
-    .assert_debug_eq(&uses);
+    let class = classify_block_use(package, block_id, local_id);
+    // t is passed directly to Consume — whole-value use, so the aggregate is general.
+    assert_eq!(class, UseClass::GeneralUse);
 }
 
 #[test]
@@ -94,16 +81,10 @@ fn decomposable_assign_tuple_literal_rhs() {
     let package = store.get(pkg_id);
     let block_id = find_callable_block(package, "Main");
     let local_id = find_local_var(package, "t");
-    let mut uses = Vec::new();
-    collect_uses_in_block(package, block_id, local_id, &mut uses);
-    // set t = (3, 4) is decomposable (true), final `t` is whole-value (false).
-    expect![[r#"
-            [
-                true,
-                false,
-            ]
-        "#]]
-    .assert_debug_eq(&uses);
+    let class = classify_block_use(package, block_id, local_id);
+    // set t = (3, 4) is decomposable (field-only) and the final `t` is a
+    // whole-value read; the aggregate collapses to general use.
+    assert_eq!(class, UseClass::GeneralUse);
 }
 
 #[test]
@@ -119,15 +100,9 @@ fn closure_capture_classified_as_whole_use() {
     let package = store.get(pkg_id);
     let block_id = find_callable_block(package, "Main");
     let local_id = find_local_var(package, "y");
-    let mut uses = Vec::new();
-    collect_uses_in_block(package, block_id, local_id, &mut uses);
-    // y is captured by the closure — whole-value use.
-    expect![[r#"
-            [
-                false,
-            ]
-        "#]]
-    .assert_debug_eq(&uses);
+    let class = classify_block_use(package, block_id, local_id);
+    // y is captured by the closure — whole-value use, so the aggregate is general.
+    assert_eq!(class, UseClass::GeneralUse);
 }
 
 #[test]
@@ -143,15 +118,9 @@ fn nested_field_access_classified_as_field_use() {
     let package = store.get(pkg_id);
     let block_id = find_callable_block(package, "Main");
     let local_id = find_local_var(package, "o");
-    let mut uses = Vec::new();
-    collect_uses_in_block(package, block_id, local_id, &mut uses);
+    let class = classify_block_use(package, block_id, local_id);
     // o.I.X is a nested field access — still field-only.
-    expect![[r#"
-            [
-                true,
-            ]
-        "#]]
-    .assert_debug_eq(&uses);
+    assert_eq!(class, UseClass::FieldOnly);
 }
 
 #[test]
@@ -390,7 +359,6 @@ fn variant_names(uses: &[ParamUse]) -> Vec<&'static str> {
     uses.iter()
         .map(|u| match u {
             ParamUse::FieldAccess => "FieldAccess",
-            ParamUse::Decomposable => "Decomposable",
             ParamUse::WholeValueRead(_) => "WholeValueRead",
             ParamUse::HardBlock => "HardBlock",
         })

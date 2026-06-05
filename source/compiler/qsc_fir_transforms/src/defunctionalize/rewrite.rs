@@ -42,6 +42,7 @@ use super::types::{
 };
 use super::{build_spec_key, ty_contains_arrow};
 use crate::EMPTY_EXEC_RANGE;
+use crate::walk_utils::{UseClass, classify_block_use};
 use qsc_data_structures::functors::FunctorApp;
 use qsc_data_structures::span::Span;
 use qsc_fir::assigner::Assigner;
@@ -1022,11 +1023,7 @@ fn prune_dead_callable_locals_in_block(package: &mut Package, block_id: qsc_fir:
                         collect_bound_pat_vars(package, pat_id, &mut bound_vars);
                         !bound_vars.is_empty()
                             && bound_vars.iter().all(|var| {
-                                let mut uses = Vec::new();
-                                crate::walk_utils::collect_uses_in_block(
-                                    package, block_id, *var, &mut uses,
-                                );
-                                uses.is_empty()
+                                classify_block_use(package, block_id, *var) == UseClass::Unused
                             })
                     } else {
                         false
@@ -1078,11 +1075,9 @@ fn remove_dead_callable_local_from_block(
             // unused; a tuple pattern may bind siblings that are still live.
             let mut bound_vars = Vec::new();
             collect_bound_pat_vars(package, pat_id, &mut bound_vars);
-            bound_vars.iter().all(|&var| {
-                let mut uses = Vec::new();
-                crate::walk_utils::collect_uses_in_block(package, block_id, var, &mut uses);
-                uses.is_empty()
-            })
+            bound_vars
+                .iter()
+                .all(|&var| classify_block_use(package, block_id, var) == UseClass::Unused)
         } else {
             false
         };

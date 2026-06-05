@@ -17,10 +17,13 @@
 //!   of these recurse into closure bodies — [`ExprKind::Closure`] is treated
 //!   as a leaf, so callables reached only through a closure capture are not
 //!   visited transitively.
-//! - **Local-variable use classification.** [`collect_uses_in_block`] and
-//!   [`collect_uses_in_expr`] record every occurrence of a [`LocalVarId`],
-//!   classifying each as either a *field-only* use or a *whole-value* use.
-//!   See [`# Use classification`](#use-classification) below for the rules.
+//! - **Local-variable use classification.** [`for_each_use_event`] emits a
+//!   [`UseEvent`] for every occurrence of a [`LocalVarId`], classifying each
+//!   as either a *field-only* use or a *whole-value* use.
+//!   [`classify_uses_in_block`] collects those events into a per-site
+//!   [`ParamUse`] vector, while [`classify_block_use`] folds them into a
+//!   single [`UseClass`] aggregate. See
+//!   [`# Use classification`](#use-classification) below for the rules.
 //! - **Reachable-`ExprId` collectors.** [`collect_expr_ids_in_entry`],
 //!   [`collect_expr_ids_in_local_callables`], and
 //!   [`collect_expr_ids_in_entry_and_local_callables`] return every
@@ -31,9 +34,9 @@
 //! # Use classification
 //!
 //! Tuple-decomposing passes rely on the *field-only* vs. *whole-value*
-//! distinction recorded by [`collect_uses_in_block`] and
-//! [`collect_uses_in_expr`] to decide whether a local can be scalarized
-//! safely. The rules are:
+//! distinction recorded by [`for_each_use_event`] (surfaced through
+//! [`classify_uses_in_block`] and [`classify_block_use`]) to decide whether a
+//! local can be scalarized safely. The rules are:
 //! - A **"use"** is any expression that mentions the local: a
 //!   `Var(Res::Local(local))` read, a [`Closure`](ExprKind::Closure)
 //!   capture, or an assignment whose left-hand side resolves to the local.
@@ -198,221 +201,171 @@ where
     }
 }
 
-/// Classifies uses of `local_id` in a block.
-///
-/// Pushes `true` for field-only uses, `false` for whole-value uses.
-pub(crate) fn collect_uses_in_block(
-    package: &Package,
-    block_id: BlockId,
-    local_id: LocalVarId,
-    uses: &mut Vec<bool>,
-) {
-    let block = package.get_block(block_id);
-    for &stmt_id in &block.stmts {
-        let stmt = package.get_stmt(stmt_id);
-        match &stmt.kind {
-            StmtKind::Expr(e) | StmtKind::Semi(e) => {
-                collect_uses_in_expr(package, *e, local_id, uses, false);
-            }
-            StmtKind::Local(_, _, expr) => {
-                collect_uses_in_expr(package, *expr, local_id, uses, false);
-            }
-            StmtKind::Item(_) => {}
-        }
-    }
+/// A single classified occurrence of a local, emitted by
+/// [`for_each_use_event`]. This is what both
+/// [`ParamUse`] and [`UseClass`] are derived from.
+enum UseEvent {
+    /// A `Field::Path` or `Field::Prim` projection over the local.
+    FieldAccess,
+    /// A whole-tuple assignment whose right-hand side is a tuple literal.
+    Decomposable,
+    /// A bare `Var(Res::Local(local))` read at the given expression.
+    WholeValueRead(ExprId),
+    /// A use that prevents promotion: a non-tuple whole-value reassignment, a
+    /// closure capture, or a non-`Path`/`Prim` field projection.
+    HardBlock,
 }
 
-/// Recursively classifies uses of `local_id` in an expression.
-///
-/// `inside_field` is true when `expr_id` is the direct child of a
-/// `Field(_, Path(_))` or non-empty `AssignField(_, Path(_), _)` — meaning the
-/// variable reference is being used for field access.
-pub(crate) fn collect_uses_in_expr(
-    package: &Package,
-    expr_id: ExprId,
-    local_id: LocalVarId,
-    uses: &mut Vec<bool>,
-    inside_field: bool,
-) {
-    let expr = package.get_expr(expr_id);
-    match &expr.kind {
-        ExprKind::Var(Res::Local(var_id), _) if *var_id == local_id => {
-            uses.push(inside_field);
-        }
-        ExprKind::Field(inner, Field::Path(_)) => {
-            collect_uses_in_expr(package, *inner, local_id, uses, true);
-        }
-        ExprKind::AssignField(record, Field::Path(path), value) if !path.indices.is_empty() => {
-            collect_uses_in_expr(package, *record, local_id, uses, true);
-            collect_uses_in_expr(package, *value, local_id, uses, false);
-        }
-        ExprKind::Array(es) | ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
-            for &e in es {
-                collect_uses_in_expr(package, e, local_id, uses, false);
-            }
-        }
-        ExprKind::Assign(a, b) => {
-            let lhs_expr = package.get_expr(*a);
-            let rhs_expr = package.get_expr(*b);
-            if let ExprKind::Var(Res::Local(var_id), _) = &lhs_expr.kind
-                && *var_id == local_id
-                && matches!(rhs_expr.kind, ExprKind::Tuple(_))
-            {
-                // Whole-tuple assignment with tuple literal RHS: treat as decomposable.
-                uses.push(true);
-                if let ExprKind::Tuple(elements) = &rhs_expr.kind {
-                    for &e in elements {
-                        collect_uses_in_expr(package, e, local_id, uses, false);
-                    }
-                }
-            } else {
-                collect_uses_in_expr(package, *a, local_id, uses, false);
-                collect_uses_in_expr(package, *b, local_id, uses, false);
-            }
-        }
-        ExprKind::ArrayRepeat(a, b)
-        | ExprKind::AssignOp(_, a, b)
-        | ExprKind::BinOp(_, a, b)
-        | ExprKind::Call(a, b)
-        | ExprKind::Index(a, b)
-        | ExprKind::AssignField(a, _, b)
-        | ExprKind::UpdateField(a, _, b) => {
-            collect_uses_in_expr(package, *a, local_id, uses, false);
-            collect_uses_in_expr(package, *b, local_id, uses, false);
-        }
-        ExprKind::AssignIndex(a, b, c) | ExprKind::UpdateIndex(a, b, c) => {
-            collect_uses_in_expr(package, *a, local_id, uses, false);
-            collect_uses_in_expr(package, *b, local_id, uses, false);
-            collect_uses_in_expr(package, *c, local_id, uses, false);
-        }
-        ExprKind::Block(block_id) => {
-            collect_uses_in_block(package, *block_id, local_id, uses);
-        }
-        ExprKind::Fail(e) | ExprKind::Return(e) | ExprKind::UnOp(_, e) => {
-            collect_uses_in_expr(package, *e, local_id, uses, false);
-        }
-        ExprKind::Field(inner, _) => {
-            collect_uses_in_expr(package, *inner, local_id, uses, false);
-        }
-        ExprKind::If(cond, body, otherwise) => {
-            collect_uses_in_expr(package, *cond, local_id, uses, false);
-            collect_uses_in_expr(package, *body, local_id, uses, false);
-            if let Some(e) = otherwise {
-                collect_uses_in_expr(package, *e, local_id, uses, false);
-            }
-        }
-        ExprKind::Range(s, st, e) => {
-            for x in [s, st, e].into_iter().flatten() {
-                collect_uses_in_expr(package, *x, local_id, uses, false);
-            }
-        }
-        ExprKind::String(components) => {
-            for c in components {
-                if let qsc_fir::fir::StringComponent::Expr(e) = c {
-                    collect_uses_in_expr(package, *e, local_id, uses, false);
-                }
-            }
-        }
-        ExprKind::While(cond, block_id) => {
-            collect_uses_in_expr(package, *cond, local_id, uses, false);
-            collect_uses_in_block(package, *block_id, local_id, uses);
-        }
-        ExprKind::Closure(vars, _) => {
-            if vars.contains(&local_id) {
-                uses.push(false);
-            }
-        }
-        ExprKind::Struct(_, copy, fields) => {
-            if let Some(c) = copy {
-                collect_uses_in_expr(package, *c, local_id, uses, false);
-            }
-            for fa in fields {
-                collect_uses_in_expr(package, fa.value, local_id, uses, false);
-            }
-        }
-        ExprKind::Hole | ExprKind::Lit(_) | ExprKind::Var(_, _) => {}
+/// Aggregate view of how a local is used, folded from [`UseEvent`]s by
+/// [`UseClass::observe`]. Forms the lattice `Unused < FieldOnly < GeneralUse`
+/// with `GeneralUse` as the absorbing top. The variant declaration order
+/// matches the lattice order so the derived [`Ord`] agrees with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum UseClass {
+    /// The local is never mentioned.
+    Unused,
+    /// Every mention is a field-only projection or a decomposable assignment.
+    FieldOnly,
+    /// At least one whole-value read or promotion-blocking use is present.
+    GeneralUse,
+}
+
+impl UseClass {
+    /// Raises the class to account for `event`, never lowering it.
+    ///
+    /// `FieldAccess`/`Decomposable` contribute at least `FieldOnly`;
+    /// `WholeValueRead`/`HardBlock` contribute `GeneralUse` (the absorbing
+    /// top).
+    fn observe(&mut self, event: &UseEvent) {
+        let level = match event {
+            UseEvent::FieldAccess | UseEvent::Decomposable => UseClass::FieldOnly,
+            UseEvent::WholeValueRead(_) | UseEvent::HardBlock => UseClass::GeneralUse,
+        };
+        *self = (*self).max(level);
     }
 }
 
 /// Classification of a single use of a local variable.
 ///
-/// Unlike the boolean [`collect_uses_in_block`] classifier, this variant
-/// records the [`ExprId`] of every whole-value read so a later pass can
+/// Records the [`ExprId`] of every whole-value read so a later pass can
 /// rewrite those sites in place rather than disqualifying the local outright.
+/// This is the per-site carrier produced by [`classify_uses_in_block`], the
+/// `Vec<ParamUse>` sink over [`for_each_use_event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParamUse {
     /// A `Field::Path` or `Field::Prim` projection over the local
     /// (for example `p.0` or `p::Item`).
     FieldAccess,
-    /// A whole-tuple assignment whose right-hand side is a tuple literal;
-    /// each element flows to a separate field, so the local is decomposable.
-    Decomposable,
     /// A bare `Var(Res::Local(local))` read at the given expression.
     WholeValueRead(ExprId),
-    /// A use that prevents promotion: a whole-value reassignment from a
-    /// non-tuple right-hand side, a closure capture, or a non-`Path`/`Prim`
+    /// A use that prevents promotion: a whole-value reassignment (tuple-literal
+    /// or other right-hand side), a closure capture, or a non-`Path`/`Prim`
     /// field projection.
     HardBlock,
 }
 
 /// Classifies uses of `local_id` in a block, recording each as a [`ParamUse`].
 ///
-/// This is the [`ParamUse`] counterpart of [`collect_uses_in_block`]: it
-/// preserves the whole-value read sites (as [`ParamUse::WholeValueRead`])
-/// instead of collapsing them to a single boolean.
+/// This is the `Vec<ParamUse>` sink over [`for_each_use_event`]: it preserves
+/// the whole-value read sites (as [`ParamUse::WholeValueRead`]) so a later pass
+/// can rewrite them in place. Callers needing only the aggregate
+/// classification should use [`classify_block_use`] instead, which avoids the
+/// allocation.
 pub(crate) fn classify_uses_in_block(
     package: &Package,
     block_id: BlockId,
     local_id: LocalVarId,
     out: &mut Vec<ParamUse>,
 ) {
+    for_each_use_event_in_block(package, block_id, local_id, &mut |event| {
+        out.push(match event {
+            UseEvent::FieldAccess => ParamUse::FieldAccess,
+            // A tuple-literal reassignment (`set local = (..)`) disqualifies the
+            // local from promotion, so it folds into `HardBlock`. For the only
+            // caller (parameter classification) it is also borrowck-unreachable:
+            // `Qsc.BorrowCk.Mutability` forbids assigning to a parameter.
+            UseEvent::Decomposable | UseEvent::HardBlock => ParamUse::HardBlock,
+            UseEvent::WholeValueRead(id) => ParamUse::WholeValueRead(id),
+        });
+    });
+}
+
+/// Folds the uses of `local_id` in a block into a single [`UseClass`].
+///
+/// Runs the [`for_each_use_event`] traversal without allocating, raising the
+/// aggregate via [`UseClass::observe`]. An empty block yields
+/// [`UseClass::Unused`].
+pub(crate) fn classify_block_use(
+    package: &Package,
+    block_id: BlockId,
+    local_id: LocalVarId,
+) -> UseClass {
+    let mut class = UseClass::Unused;
+    for_each_use_event_in_block(package, block_id, local_id, &mut |event| {
+        class.observe(&event);
+    });
+    class
+}
+
+/// Drives [`for_each_use_event`] over every statement expression in a block.
+fn for_each_use_event_in_block<F: FnMut(UseEvent)>(
+    package: &Package,
+    block_id: BlockId,
+    local_id: LocalVarId,
+    visit: &mut F,
+) {
     let block = package.get_block(block_id);
     for &stmt_id in &block.stmts {
         let stmt = package.get_stmt(stmt_id);
         match &stmt.kind {
             StmtKind::Expr(e) | StmtKind::Semi(e) => {
-                classify_uses_in_expr(package, *e, local_id, out, false);
+                for_each_use_event(package, *e, local_id, false, visit);
             }
             StmtKind::Local(_, _, expr) => {
-                classify_uses_in_expr(package, *expr, local_id, out, false);
+                for_each_use_event(package, *expr, local_id, false, visit);
             }
             StmtKind::Item(_) => {}
         }
     }
 }
 
-/// Recursively classifies uses of `local_id` in an expression.
+/// Recursively emits a [`UseEvent`] for each use of `local_id` in an
+/// expression.
+///
+/// This is the single source-of-truth `ExprKind` match for local-use
+/// classification; [`classify_uses_in_block`] and [`classify_block_use`] are
+/// thin sinks over it.
 ///
 /// `inside_field` is true when `expr_id` is the direct child of a
 /// `Field(_, Path(_) | Prim(_))` or non-empty `AssignField(_, Path(_), _)` —
 /// meaning the variable reference is being used for field access.
-#[allow(clippy::too_many_lines)] // Exhaustive `ExprKind` match mirrors `collect_uses_in_expr`.
-fn classify_uses_in_expr(
+#[allow(clippy::too_many_lines)] // Exhaustive `ExprKind` match: the sole local-use classifier traversal.
+fn for_each_use_event<F: FnMut(UseEvent)>(
     package: &Package,
     expr_id: ExprId,
     local_id: LocalVarId,
-    out: &mut Vec<ParamUse>,
     inside_field: bool,
+    visit: &mut F,
 ) {
     let expr = package.get_expr(expr_id);
     match &expr.kind {
         ExprKind::Var(Res::Local(var_id), _) if *var_id == local_id => {
             if inside_field {
-                out.push(ParamUse::FieldAccess);
+                visit(UseEvent::FieldAccess);
             } else {
-                out.push(ParamUse::WholeValueRead(expr_id));
+                visit(UseEvent::WholeValueRead(expr_id));
             }
         }
         ExprKind::Field(inner, Field::Path(_) | Field::Prim(_)) => {
-            classify_uses_in_expr(package, *inner, local_id, out, true);
+            for_each_use_event(package, *inner, local_id, true, visit);
         }
         ExprKind::AssignField(record, Field::Path(path), value) if !path.indices.is_empty() => {
-            classify_uses_in_expr(package, *record, local_id, out, true);
-            classify_uses_in_expr(package, *value, local_id, out, false);
+            for_each_use_event(package, *record, local_id, true, visit);
+            for_each_use_event(package, *value, local_id, false, visit);
         }
         ExprKind::Array(es) | ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
             for &e in es {
-                classify_uses_in_expr(package, e, local_id, out, false);
+                for_each_use_event(package, e, local_id, false, visit);
             }
         }
         ExprKind::Assign(a, b) => {
@@ -423,18 +376,18 @@ fn classify_uses_in_expr(
             {
                 if let ExprKind::Tuple(elements) = &rhs_expr.kind {
                     // Tuple-literal RHS: each element flows to its own field.
-                    out.push(ParamUse::Decomposable);
+                    visit(UseEvent::Decomposable);
                     for &e in elements {
-                        classify_uses_in_expr(package, e, local_id, out, false);
+                        for_each_use_event(package, e, local_id, false, visit);
                     }
                 } else {
                     // Non-tuple whole-value reassignment: block.
-                    out.push(ParamUse::HardBlock);
-                    classify_uses_in_expr(package, *b, local_id, out, false);
+                    visit(UseEvent::HardBlock);
+                    for_each_use_event(package, *b, local_id, false, visit);
                 }
             } else {
-                classify_uses_in_expr(package, *a, local_id, out, false);
-                classify_uses_in_expr(package, *b, local_id, out, false);
+                for_each_use_event(package, *a, local_id, false, visit);
+                for_each_use_event(package, *b, local_id, false, visit);
             }
         }
         ExprKind::ArrayRepeat(a, b)
@@ -444,19 +397,19 @@ fn classify_uses_in_expr(
         | ExprKind::Index(a, b)
         | ExprKind::AssignField(a, _, b)
         | ExprKind::UpdateField(a, _, b) => {
-            classify_uses_in_expr(package, *a, local_id, out, false);
-            classify_uses_in_expr(package, *b, local_id, out, false);
+            for_each_use_event(package, *a, local_id, false, visit);
+            for_each_use_event(package, *b, local_id, false, visit);
         }
         ExprKind::AssignIndex(a, b, c) | ExprKind::UpdateIndex(a, b, c) => {
-            classify_uses_in_expr(package, *a, local_id, out, false);
-            classify_uses_in_expr(package, *b, local_id, out, false);
-            classify_uses_in_expr(package, *c, local_id, out, false);
+            for_each_use_event(package, *a, local_id, false, visit);
+            for_each_use_event(package, *b, local_id, false, visit);
+            for_each_use_event(package, *c, local_id, false, visit);
         }
         ExprKind::Block(block_id) => {
-            classify_uses_in_block(package, *block_id, local_id, out);
+            for_each_use_event_in_block(package, *block_id, local_id, visit);
         }
         ExprKind::Fail(e) | ExprKind::Return(e) | ExprKind::UnOp(_, e) => {
-            classify_uses_in_expr(package, *e, local_id, out, false);
+            for_each_use_event(package, *e, local_id, false, visit);
         }
         ExprKind::Field(inner, _) => {
             // Non-`Path`/`Prim` field projection keeps the whole value live.
@@ -464,45 +417,45 @@ fn classify_uses_in_expr(
             if let ExprKind::Var(Res::Local(var_id), _) = &inner_expr.kind
                 && *var_id == local_id
             {
-                out.push(ParamUse::HardBlock);
+                visit(UseEvent::HardBlock);
             } else {
-                classify_uses_in_expr(package, *inner, local_id, out, false);
+                for_each_use_event(package, *inner, local_id, false, visit);
             }
         }
         ExprKind::If(cond, body, otherwise) => {
-            classify_uses_in_expr(package, *cond, local_id, out, false);
-            classify_uses_in_expr(package, *body, local_id, out, false);
+            for_each_use_event(package, *cond, local_id, false, visit);
+            for_each_use_event(package, *body, local_id, false, visit);
             if let Some(e) = otherwise {
-                classify_uses_in_expr(package, *e, local_id, out, false);
+                for_each_use_event(package, *e, local_id, false, visit);
             }
         }
         ExprKind::Range(s, st, e) => {
             for x in [s, st, e].into_iter().flatten() {
-                classify_uses_in_expr(package, *x, local_id, out, false);
+                for_each_use_event(package, *x, local_id, false, visit);
             }
         }
         ExprKind::String(components) => {
             for c in components {
                 if let qsc_fir::fir::StringComponent::Expr(e) = c {
-                    classify_uses_in_expr(package, *e, local_id, out, false);
+                    for_each_use_event(package, *e, local_id, false, visit);
                 }
             }
         }
         ExprKind::While(cond, block_id) => {
-            classify_uses_in_expr(package, *cond, local_id, out, false);
-            classify_uses_in_block(package, *block_id, local_id, out);
+            for_each_use_event(package, *cond, local_id, false, visit);
+            for_each_use_event_in_block(package, *block_id, local_id, visit);
         }
         ExprKind::Closure(vars, _) => {
             if vars.contains(&local_id) {
-                out.push(ParamUse::HardBlock);
+                visit(UseEvent::HardBlock);
             }
         }
         ExprKind::Struct(_, copy, fields) => {
             if let Some(c) = copy {
-                classify_uses_in_expr(package, *c, local_id, out, false);
+                for_each_use_event(package, *c, local_id, false, visit);
             }
             for fa in fields {
-                classify_uses_in_expr(package, fa.value, local_id, out, false);
+                for_each_use_event(package, fa.value, local_id, false, visit);
             }
         }
         ExprKind::Hole | ExprKind::Lit(_) | ExprKind::Var(_, _) => {}
