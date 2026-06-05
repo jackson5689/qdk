@@ -20,6 +20,7 @@
 //!   [`identity_closure_peephole`]).
 //!
 
+use qsc_data_structures::span::Span;
 use qsc_fir::fir::{
     Block, BlockId, CallableImpl, Expr, ExprId, ExprKind, ItemKind, LocalVarId, Mutability,
     Package, PackageId, PackageLookup, PackageStore, Pat, PatId, PatKind, Res, Stmt, StmtId,
@@ -34,10 +35,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 ///
 /// Only expressions in `reachable_expr_ids` are scanned for promotion candidates
 /// and identity-closure patterns, restricting analysis to entry-reachable code.
-pub(super) fn run(store: &mut PackageStore, package_id: PackageId, reachable_expr_ids: &[ExprId]) {
+pub(super) fn run(
+    store: &mut PackageStore,
+    package_id: PackageId,
+    reachable_expr_ids: &[ExprId],
+) -> FxHashMap<ExprId, Span> {
     promote_single_use_callable_locals(store, package_id, reachable_expr_ids);
     promote_adjacent_aggregate_callable_aliases(store, package_id);
-    identity_closure_peephole(store, package_id, reachable_expr_ids);
+    identity_closure_peephole(store, package_id, reachable_expr_ids)
 }
 
 /// Promotes an adjacent, single-use aggregate local into a following tuple
@@ -439,31 +444,40 @@ fn identity_closure_peephole(
     store: &mut PackageStore,
     package_id: PackageId,
     reachable_expr_ids: &[ExprId],
-) {
+) -> FxHashMap<ExprId, Span> {
     // Collect replacements using an immutable borrow.
     let replacements = {
         let pkg = store.get(package_id);
         collect_identity_closures(pkg, reachable_expr_ids)
     };
 
-    // Apply replacements using a mutable borrow.
+    // Apply replacements using a mutable borrow, recording the discarded
+    // lambda-body call span for each collapsed identity-closure init node so
+    // analysis can stamp it onto the surviving direct `Call`.
+    let mut collapsed_spans = FxHashMap::default();
     if !replacements.is_empty() {
         let pkg = store.get_mut(package_id);
-        for (expr_id, new_kind) in replacements {
+        for (expr_id, new_kind, inner_span) in replacements {
             pkg.exprs
                 .get_mut(expr_id)
                 .expect("expression should exist")
                 .kind = new_kind;
+            if let Some(span) = inner_span {
+                collapsed_spans.insert(expr_id, span);
+            }
         }
     }
+    collapsed_spans
 }
 
-/// Scans reachable expressions and collects `(ExprId, replacement ExprKind)` pairs
-/// for identity closures.
+/// Scans reachable expressions and collects `(ExprId, replacement ExprKind,
+/// Option<Span>)` triples for identity closures. The optional span is the
+/// discarded lambda-body call span, set on the collapsed init-expr node so the
+/// surviving direct `Call` can be re-stamped with the original body span.
 fn collect_identity_closures(
     pkg: &Package,
     reachable_expr_ids: &[ExprId],
-) -> Vec<(ExprId, ExprKind)> {
+) -> Vec<(ExprId, ExprKind, Option<Span>)> {
     let mut replacements = Vec::new();
 
     for &expr_id in reachable_expr_ids {
@@ -485,7 +499,7 @@ fn check_identity_closure(
     closure_expr_id: ExprId,
     captures: &[LocalVarId],
     target: qsc_fir::fir::LocalItemId,
-) -> Vec<(ExprId, ExprKind)> {
+) -> Vec<(ExprId, ExprKind, Option<Span>)> {
     // Get the closure's callable declaration.
     let Some(item) = pkg.items.get(target) else {
         return Vec::new();
@@ -514,6 +528,7 @@ fn check_identity_closure(
     };
 
     let call_expr = pkg.get_expr(call_expr_id);
+    let inner_span = call_expr.span;
     let (callee_id, args_id) = match &call_expr.kind {
         ExprKind::Call(callee, args) => (*callee, *args),
         _ => return Vec::new(),
@@ -556,6 +571,7 @@ fn check_identity_closure(
             vec![(
                 closure_expr_id,
                 ExprKind::Var(Res::Local(captures[capture_idx]), Vec::new()),
+                Some(inner_span),
             )]
         }
         // Callee is a global item — replace with the global reference.
@@ -563,6 +579,7 @@ fn check_identity_closure(
             vec![(
                 closure_expr_id,
                 ExprKind::Var(Res::Item(*item_id), generic_args.clone()),
+                Some(inner_span),
             )]
         }
         // Callee is a functor-wrapped expression — replace closure with the functor
@@ -579,10 +596,12 @@ fn check_identity_closure(
                         (
                             *inner_id,
                             ExprKind::Var(Res::Local(captures[capture_idx]), Vec::new()),
+                            None,
                         ),
                         (
                             closure_expr_id,
                             ExprKind::UnOp(UnOp::Functor(*functor), *inner_id),
+                            Some(inner_span),
                         ),
                     ]
                 }
@@ -592,6 +611,7 @@ fn check_identity_closure(
                     vec![(
                         closure_expr_id,
                         ExprKind::UnOp(UnOp::Functor(*functor), *inner_id),
+                        Some(inner_span),
                     )]
                 }
                 _ => Vec::new(),

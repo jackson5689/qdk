@@ -3334,3 +3334,41 @@ fn zero_capture_conditional_alias_dispatches_correctly() {
         "conditional alias should preserve both S and Adjoint S dispatch targets, got {targets:?}"
     );
 }
+
+/// When an identity closure `q => H(q)` is eta-reduced and its direct call is
+/// rewritten, the surviving direct `Call` expr must carry the original lambda
+/// body span (`H(q)`), not the discarded `f(q)` call-site span, so circuit
+/// instructions point at the lambda body, matching un-optimized evaluation.
+#[test]
+fn direct_call_preserves_lambda_body_span() {
+    let source = "
+        operation Main() : Unit {
+            use q = Qubit();
+            let f = q => H(q);
+            f(q);
+        }
+    ";
+    let (fir_store, fir_pkg_id) = compile_and_defunctionalize(source);
+    let package = fir_store.get(fir_pkg_id);
+    let decl = callable_decl(package, "Main");
+
+    let mut call_span = None;
+    crate::walk_utils::for_each_expr_in_callable_impl(
+        package,
+        &decl.implementation,
+        &mut |_expr_id, expr| {
+            if let fir::ExprKind::Call(callee_id, _) = &expr.kind
+                && call_target_name(&fir_store, package, *callee_id).as_deref() == Some("H")
+            {
+                call_span = Some(expr.span);
+            }
+        },
+    );
+
+    let span = call_span.expect("expected a surviving direct call to H in Main");
+    let slice = &source[span.lo as usize..span.hi as usize];
+    assert_eq!(
+        slice, "H(q)",
+        "surviving direct call should carry the lambda body span, got {slice:?}"
+    );
+}

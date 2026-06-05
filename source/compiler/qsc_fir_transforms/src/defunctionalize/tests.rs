@@ -266,8 +266,8 @@ fn check_analysis_with_capabilities(
         .collect();
     let reachable_expr_ids =
         collect_expr_ids_in_entry_and_local_callables(package, &local_item_ids);
-    super::prepass::run(&mut fir_store, fir_pkg_id, &reachable_expr_ids);
-    let result = defunc_analysis::analyze(&mut fir_store, fir_pkg_id, &reachable);
+    let collapsed_spans = super::prepass::run(&mut fir_store, fir_pkg_id, &reachable_expr_ids);
+    let result = defunc_analysis::analyze(&mut fir_store, fir_pkg_id, &reachable, &collapsed_spans);
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("callable_params: {}", result.callable_params.len()));

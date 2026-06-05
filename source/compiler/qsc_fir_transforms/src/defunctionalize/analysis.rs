@@ -30,6 +30,7 @@ use super::types::{
 };
 use crate::fir_builder::functored_specs;
 use qsc_data_structures::functors::FunctorApp;
+use qsc_data_structures::span::Span;
 use qsc_fir::fir::{
     BinOp, BlockId, CallableImpl, ExprId, ExprKind, Field, FieldAssign, FieldPath, ItemId,
     ItemKind, Lit, LocalVarId, Mutability, Package, PackageId, PackageLookup, PackageStore, PatId,
@@ -60,10 +61,11 @@ pub(super) fn analyze(
     store: &mut PackageStore,
     package_id: PackageId,
     reachable: &FxHashSet<StoreItemId>,
+    collapsed_spans: &FxHashMap<ExprId, Span>,
 ) -> AnalysisResult {
     let hof_params = find_callable_params(store, reachable);
     let (call_sites, direct_call_sites, lattice_states) =
-        collect_call_sites(store, package_id, reachable, &hof_params);
+        collect_call_sites(store, package_id, reachable, &hof_params, collapsed_spans);
     AnalysisResult {
         callable_params: hof_params.into_values().flatten().collect(),
         call_sites,
@@ -198,6 +200,10 @@ struct CallRecorder<'a> {
     hof_params: &'a FxHashMap<StoreItemId, Vec<CallableParam>>,
     call_sites: &'a mut Vec<CallSite>,
     direct_call_sites: &'a mut Vec<DirectCallSite>,
+    /// Spans of lambda bodies discarded by the identity-closure peephole,
+    /// keyed by the collapsed init-expr node, stamped onto surviving direct
+    /// calls so circuit instructions point at the original lambda body.
+    collapsed_spans: &'a FxHashMap<ExprId, Span>,
 }
 
 /// Walks the bodies of all reachable callables in the target package and
@@ -208,6 +214,7 @@ fn collect_call_sites(
     package_id: PackageId,
     reachable: &FxHashSet<StoreItemId>,
     hof_params: &FxHashMap<StoreItemId, Vec<CallableParam>>,
+    collapsed_spans: &FxHashMap<ExprId, Span>,
 ) -> (Vec<CallSite>, Vec<DirectCallSite>, LatticeStates) {
     let package = store.get(package_id);
     let mut call_sites = Vec::new();
@@ -227,6 +234,7 @@ fn collect_call_sites(
                 hof_params,
                 call_sites: &mut call_sites,
                 direct_call_sites: &mut direct_call_sites,
+                collapsed_spans,
             };
             let locals = build_callable_flow_state(
                 package,
@@ -260,6 +268,7 @@ fn collect_call_sites(
             hof_params,
             call_sites: &mut call_sites,
             direct_call_sites: &mut direct_call_sites,
+            collapsed_spans,
         };
         analyze_expr_flow(
             package,
@@ -286,6 +295,7 @@ fn inspect_call_expr(
     call_sites: &mut Vec<CallSite>,
     direct_call_sites: &mut Vec<DirectCallSite>,
     package_id: PackageId,
+    collapsed_spans: &FxHashMap<ExprId, Span>,
 ) {
     let ExprKind::Call(callee_expr_id, args_expr_id) = &expr.kind else {
         return;
@@ -370,6 +380,7 @@ fn inspect_call_expr(
         locals,
         direct_call_sites,
         package_id,
+        collapsed_spans,
     );
 }
 
@@ -389,6 +400,7 @@ fn expr_contains_hole(pkg: &Package, expr_id: ExprId) -> bool {
 /// Inspects a direct `Call(callee, args)` expression whose callee resolves
 /// to a concrete callable value (global, closure, or functor-applied
 /// callable) and, when resolution succeeds, records a [`DirectCallSite`].
+#[allow(clippy::too_many_arguments)]
 fn inspect_direct_call_expr(
     store: &PackageStore,
     pkg: &Package,
@@ -397,34 +409,41 @@ fn inspect_direct_call_expr(
     locals: &LocalState,
     direct_call_sites: &mut Vec<DirectCallSite>,
     package_id: PackageId,
+    collapsed_spans: &FxHashMap<ExprId, Span>,
 ) {
     let callee_expr = pkg.get_expr(callee_expr_id);
     if matches!(callee_expr.kind, ExprKind::Var(Res::Item(_), _)) {
         return;
     }
 
-    let resolved = if let ExprKind::Var(Res::Local(var), _) = callee_expr.kind {
+    let (resolved, def_span) = if let ExprKind::Var(Res::Local(var), _) = callee_expr.kind {
         if let Some(&init_expr_id) = locals.exprs.get(&var) {
-            resolve_callee(
-                pkg,
-                store,
-                locals,
-                init_expr_id,
-                0,
-                true,
-                &FxHashSet::default(),
-                package_id,
+            (
+                resolve_callee(
+                    pkg,
+                    store,
+                    locals,
+                    init_expr_id,
+                    0,
+                    true,
+                    &FxHashSet::default(),
+                    package_id,
+                ),
+                collapsed_spans.get(&init_expr_id).copied(),
             )
         } else {
-            resolve_callee(
-                pkg,
-                store,
-                locals,
-                callee_expr_id,
-                0,
-                false,
-                &FxHashSet::default(),
-                package_id,
+            (
+                resolve_callee(
+                    pkg,
+                    store,
+                    locals,
+                    callee_expr_id,
+                    0,
+                    false,
+                    &FxHashSet::default(),
+                    package_id,
+                ),
+                None,
             )
         }
     } else {
@@ -432,15 +451,18 @@ fn inspect_direct_call_expr(
             callee_expr.kind,
             ExprKind::Block(_) | ExprKind::If(_, _, _) | ExprKind::UnOp(_, _)
         );
-        resolve_callee(
-            pkg,
-            store,
-            locals,
-            callee_expr_id,
-            0,
-            allow_scoped_capture_exprs,
-            &FxHashSet::default(),
-            package_id,
+        (
+            resolve_callee(
+                pkg,
+                store,
+                locals,
+                callee_expr_id,
+                0,
+                allow_scoped_capture_exprs,
+                &FxHashSet::default(),
+                package_id,
+            ),
+            None,
         )
     };
 
@@ -450,6 +472,7 @@ fn inspect_direct_call_expr(
                 call_expr_id: expr_id,
                 callable,
                 condition: None,
+                def_span,
             });
         }
         CalleeLattice::Multi(candidates) => {
@@ -458,6 +481,7 @@ fn inspect_direct_call_expr(
                     call_expr_id: expr_id,
                     callable,
                     condition,
+                    def_span,
                 });
             }
         }
@@ -2429,6 +2453,7 @@ fn analyze_expr_flow(
             rec.call_sites,
             rec.direct_call_sites,
             package_id,
+            rec.collapsed_spans,
         );
     }
 }

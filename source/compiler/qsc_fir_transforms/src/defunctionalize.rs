@@ -134,9 +134,9 @@ pub fn defunctionalize(
 
         // Simplify defunctionalization analysis by eliminating callable
         // indirection patterns and exposing direct call sites.
-        prepass::run(store, package_id, &reachable_expr_ids);
+        let collapsed_spans = prepass::run(store, package_id, &reachable_expr_ids);
 
-        let analysis = analysis::analyze(store, package_id, &reachable);
+        let analysis = analysis::analyze(store, package_id, &reachable, &collapsed_spans);
 
         let spec_map = run_specialization(
             store,

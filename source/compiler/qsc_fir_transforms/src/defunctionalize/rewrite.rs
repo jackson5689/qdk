@@ -211,6 +211,13 @@ fn rewrite_direct_call(
     let ExprKind::Call(callee_id, args_id) = call_expr.kind else {
         return;
     };
+    if let Some(span) = direct_call_site.def_span {
+        package
+            .exprs
+            .get_mut(direct_call_site.call_expr_id)
+            .expect("expression should exist")
+            .span = span;
+    }
     let (_, outer_functor) = peel_body_functors(package, callee_id);
     let controlled_layers = usize::from(outer_functor.controlled);
     let package_direct_lambda = match &direct_call_site.callable {

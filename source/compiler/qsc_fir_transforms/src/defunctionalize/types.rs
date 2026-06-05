@@ -88,6 +88,8 @@ pub struct DirectCallSite {
     /// this callee is selected when the condition is true. `None` indicates
     /// the default (else) branch.
     pub condition: Option<ExprId>,
+    /// Optional source span of the original lambda body to stamp onto the surviving Call.
+    pub def_span: Option<Span>,
 }
 
 /// A resolved callable value.
