@@ -46,17 +46,16 @@ use crate::fir_builder::{
 };
 use crate::reachability::collect_reachable_from_entry;
 use crate::tuple_destructuring::{normalize_tuple_copy_assignment, normalize_tuple_destructuring};
-use crate::walk_utils::{
-    UseClass, classify_block_use, collect_expr_ids_in_local_callables, for_each_expr_in_block,
-};
+use crate::walk_utils::{UseClass, classify_block_use, collect_expr_ids_in_local_callables};
 use qsc_data_structures::span::Span;
 use qsc_fir::assigner::Assigner;
 use qsc_fir::fir::{
-    BlockId, CallableDecl, CallableImpl, Expr, ExprId, ExprKind, Field, FieldPath, ItemKind,
-    LocalItemId, LocalVarId, Package, PackageId, PackageLookup, PackageStore, PatId, PatKind, Res,
-    SpecDecl, SpecImpl, Stmt, StmtId, StmtKind,
+    Block, BlockId, CallableDecl, CallableImpl, Expr, ExprId, ExprKind, Field, FieldPath, ItemKind,
+    LocalItemId, LocalVarId, Package, PackageId, PackageLookup, PackageStore, Pat, PatId, PatKind,
+    Res, SpecDecl, SpecImpl, Stmt, StmtId, StmtKind,
 };
 use qsc_fir::ty::Ty;
+use qsc_fir::visit::{self, Visitor};
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
 
@@ -191,7 +190,7 @@ fn collect_candidates_in_spec(
 ) {
     let package = store.get(package_id);
     // Collect all local bindings with a multi-field tuple type.
-    let bindings = find_tuple_bindings_in_block(store, package_id, spec.block);
+    let bindings = find_tuple_bindings_in_block(package, spec.block);
 
     for binding in bindings {
         // Verify ALL uses are field-only.
@@ -215,94 +214,55 @@ struct TupleBinding {
     name: Rc<str>,
 }
 
-/// Recursively walks a pattern to find `PatKind::Bind` nodes with non-empty
-/// tuple types. This handles patterns produced by a previous tuple-decompose pass that
-/// transformed `Bind(t)` into `Tuple([Bind(t_0), Bind(t_1), ...])` — the
-/// inner `Bind(t_0)` would otherwise be invisible to the scanner.
-fn find_binds_in_pat(
-    store: &PackageStore,
-    package_id: PackageId,
-    pat_id: PatId,
-    bindings: &mut Vec<TupleBinding>,
-) {
-    let package = store.get(package_id);
-    let pat = package.get_pat(pat_id);
-    match &pat.kind {
-        PatKind::Bind(ident) => {
-            let elem_types = match &pat.ty {
-                Ty::Tuple(elems) if !elems.is_empty() => Some(elems.clone()),
-                _ => None,
-            };
-            if let Some(elem_types) = elem_types {
-                bindings.push(TupleBinding {
-                    local_id: ident.id,
-                    pat_id,
-                    elem_types,
-                    name: ident.name.clone(),
-                });
-            }
+/// Collects tuple-typed local bindings (`StmtKind::Local` patterns whose
+/// `PatKind::Bind` carries a non-empty `Ty::Tuple`) reachable from a block.
+struct TupleBindingCollector<'a> {
+    package: &'a Package,
+    bindings: Vec<TupleBinding>,
+}
+
+impl<'a> Visitor<'a> for TupleBindingCollector<'a> {
+    fn get_block(&self, id: BlockId) -> &'a Block {
+        self.package.get_block(id)
+    }
+
+    fn get_expr(&self, id: ExprId) -> &'a Expr {
+        self.package.get_expr(id)
+    }
+
+    fn get_pat(&self, id: PatId) -> &'a Pat {
+        self.package.get_pat(id)
+    }
+
+    fn get_stmt(&self, id: StmtId) -> &'a Stmt {
+        self.package.get_stmt(id)
+    }
+
+    fn visit_pat(&mut self, id: PatId) {
+        let pat = self.package.get_pat(id);
+        if let PatKind::Bind(ident) = &pat.kind
+            && let Ty::Tuple(elems) = &pat.ty
+            && !elems.is_empty()
+        {
+            self.bindings.push(TupleBinding {
+                local_id: ident.id,
+                pat_id: id,
+                elem_types: elems.clone(),
+                name: ident.name.clone(),
+            });
         }
-        PatKind::Tuple(sub_pats) => {
-            for &sub_pat_id in sub_pats {
-                find_binds_in_pat(store, package_id, sub_pat_id, bindings);
-            }
-        }
-        PatKind::Discard => {}
+        visit::walk_pat(self, id);
     }
 }
 
-/// Finds all `StmtKind::Local(_, pat, _)` bindings reachable from a block where
-/// `pat` is `PatKind::Bind(ident)` with a non-empty `Ty::Tuple(elems)`.
-///
-/// Candidate collection is driven by the exhaustive [`for_each_expr_in_block`]
-/// walker so that every nested block is reached — including blocks in operand
-/// position (e.g. `{ let t = (1, 2); t.0 } + { ... }`) and blocks inside `If` /
-/// `While` conditions. Each block's `StmtKind::Local` patterns are processed
-/// exactly once: the root block directly, and every nested block when its
-/// `ExprKind::Block` (or `ExprKind::While` body) node is visited during the
-/// walk.
-fn find_tuple_bindings_in_block(
-    store: &PackageStore,
-    package_id: PackageId,
-    block_id: BlockId,
-) -> Vec<TupleBinding> {
-    let mut bindings = Vec::new();
-    // Collect the root block's own `Local` patterns; the walker below only
-    // visits the block's expressions, not the block node itself.
-    collect_block_local_binds(store, package_id, block_id, &mut bindings);
-    let package = store.get(package_id);
-    for_each_expr_in_block(package, block_id, &mut |_expr_id, expr| {
-        // `Block` and `While` are the only `ExprKind` variants that hold a
-        // block directly; `If` bodies are themselves `Block` expressions, so
-        // they are reached through the `Block` arm. Each block is visited
-        // exactly once, so its `Local` patterns are collected exactly once.
-        match &expr.kind {
-            ExprKind::Block(nested_block_id) | ExprKind::While(_, nested_block_id) => {
-                collect_block_local_binds(store, package_id, *nested_block_id, &mut bindings);
-            }
-            _ => {}
-        }
-    });
-    bindings
-}
-
-/// Collects candidate tuple-typed bindings from a single block's
-/// `StmtKind::Local` patterns, without descending into nested blocks (the
-/// caller's [`for_each_expr_in_block`] walk handles expression descent).
-fn collect_block_local_binds(
-    store: &PackageStore,
-    package_id: PackageId,
-    block_id: BlockId,
-    bindings: &mut Vec<TupleBinding>,
-) {
-    let package = store.get(package_id);
-    let block = package.get_block(block_id);
-    for &stmt_id in &block.stmts {
-        let stmt = package.get_stmt(stmt_id);
-        if let StmtKind::Local(_, pat_id, _) = &stmt.kind {
-            find_binds_in_pat(store, package_id, *pat_id, bindings);
-        }
-    }
+/// Finds all tuple-typed local bindings reachable from a block.
+fn find_tuple_bindings_in_block(package: &Package, block_id: BlockId) -> Vec<TupleBinding> {
+    let mut collector = TupleBindingCollector {
+        package,
+        bindings: Vec::new(),
+    };
+    collector.visit_block(block_id);
+    collector.bindings
 }
 
 /// Returns `true` if every use of `local_id` in the block is a field access

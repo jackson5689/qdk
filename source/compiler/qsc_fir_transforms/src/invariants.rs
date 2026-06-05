@@ -44,12 +44,13 @@ mod test_utils;
 
 use crate::fir_builder::functored_specs;
 use qsc_fir::fir::{
-    BinOp, BlockId, CallableDecl, CallableImpl, ExecGraphConfig, ExecGraphDebugNode, ExecGraphNode,
-    ExprId, ExprKind, Field, Functor, ItemId, ItemKind, LocalItemId, LocalVarId, Package,
-    PackageId, PackageLookup, PackageStore, PatId, PatKind, Res, SpecDecl, StmtKind, StoreItemId,
-    UnOp,
+    BinOp, Block, BlockId, CallableDecl, CallableImpl, ExecGraphConfig, ExecGraphDebugNode,
+    ExecGraphNode, Expr, ExprId, ExprKind, Field, Functor, ItemId, ItemKind, LocalItemId,
+    LocalVarId, Package, PackageId, PackageLookup, PackageStore, Pat, PatId, PatKind, Res,
+    SpecDecl, Stmt, StmtId, StmtKind, StoreItemId, UnOp,
 };
 use qsc_fir::ty::{FunctorSet, Prim, Ty};
+use qsc_fir::visit::{self, Visitor};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::reachability::{collect_reachable_from_entry, collect_reachable_package_closure};
@@ -1356,7 +1357,12 @@ fn check_spec_local_var_consistency(
     }
 
     let context = format!("callable \"{}\" {label}", decl.name.name);
-    walk_block_for_locals(package, spec.block, &mut spec_scope, &context);
+    let mut checker = LocalScopeChecker {
+        package,
+        bound: spec_scope,
+        context,
+    };
+    checker.visit_block(spec.block);
 }
 
 /// Recursively collects all `LocalVarId`s from `PatKind::Bind` nodes.
@@ -1375,119 +1381,71 @@ fn collect_pat_bindings(package: &Package, pat_id: PatId, bound: &mut FxHashSet<
     }
 }
 
-/// Walks a block, validating references and extending the current block scope
-/// with local bindings after their initializer expressions have been checked.
-fn walk_block_for_locals(
-    package: &Package,
-    block_id: BlockId,
-    bound: &mut FxHashSet<LocalVarId>,
-    context: &str,
-) {
-    let block = package.get_block(block_id);
-    for &stmt_id in &block.stmts {
-        let stmt = package.get_stmt(stmt_id);
-        match &stmt.kind {
-            StmtKind::Expr(e) | StmtKind::Semi(e) => {
-                walk_expr_for_locals(package, *e, bound, context);
-            }
-            StmtKind::Local(_, pat, expr) => {
-                walk_expr_for_locals(package, *expr, bound, context);
-                collect_pat_bindings(package, *pat, bound);
-            }
-            StmtKind::Item(_) => {}
-        }
-    }
+/// Validates `Res::Local` references against the set of locals currently in
+/// lexical scope, driven by the FIR [`Visitor`].
+///
+/// A local binding extends the current block scope only *after* its
+/// initializer expression has been checked (`visit_stmt`); a nested block
+/// inherits the outer scope but does not leak its own bindings back out
+/// (`visit_block`). Delegating expression descent to the visitor's default
+/// `walk_expr` keeps this checker exhaustive automatically as `ExprKind`
+/// grows.
+struct LocalScopeChecker<'a> {
+    package: &'a Package,
+    bound: FxHashSet<LocalVarId>,
+    context: String,
 }
 
-/// Walks an expression tree, validating `Res::Local` references and recursing
-/// into sub-expressions. Nested block scopes inherit outer bindings but do not
-/// leak their local bindings back out to the enclosing block.
-fn walk_expr_for_locals(
-    package: &Package,
-    expr_id: ExprId,
-    bound: &FxHashSet<LocalVarId>,
-    context: &str,
-) {
-    let expr = package.get_expr(expr_id);
-
-    match &expr.kind {
-        ExprKind::Var(Res::Local(id), _) => check_local_reference(expr_id, *id, bound, context),
-        ExprKind::Closure(ids, _) => {
-            for id in ids {
-                check_local_reference(expr_id, *id, bound, context);
-            }
-        }
-        _ => {}
+impl<'a> Visitor<'a> for LocalScopeChecker<'a> {
+    fn get_block(&self, id: BlockId) -> &'a Block {
+        self.package.get_block(id)
     }
 
-    match &expr.kind {
-        ExprKind::Array(es) | ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
-            for &e in es {
-                walk_expr_for_locals(package, e, bound, context);
+    fn get_expr(&self, id: ExprId) -> &'a Expr {
+        self.package.get_expr(id)
+    }
+
+    fn get_pat(&self, id: PatId) -> &'a Pat {
+        self.package.get_pat(id)
+    }
+
+    fn get_stmt(&self, id: StmtId) -> &'a Stmt {
+        self.package.get_stmt(id)
+    }
+
+    fn visit_block(&mut self, id: BlockId) {
+        // A nested block inherits the outer scope but must not leak its own
+        // local bindings back out to the enclosing block.
+        let saved = self.bound.clone();
+        visit::walk_block(self, id);
+        self.bound = saved;
+    }
+
+    fn visit_stmt(&mut self, id: StmtId) {
+        if let StmtKind::Local(_, pat, expr) = &self.package.get_stmt(id).kind {
+            // Check the initializer before the binding is in scope, then extend
+            // the current block scope so later statements can reference it.
+            let (pat, expr) = (*pat, *expr);
+            self.visit_expr(expr);
+            collect_pat_bindings(self.package, pat, &mut self.bound);
+        } else {
+            visit::walk_stmt(self, id);
+        }
+    }
+
+    fn visit_expr(&mut self, id: ExprId) {
+        match &self.package.get_expr(id).kind {
+            ExprKind::Var(Res::Local(var_id), _) => {
+                check_local_reference(id, *var_id, &self.bound, &self.context);
             }
-        }
-        ExprKind::ArrayRepeat(a, b)
-        | ExprKind::Assign(a, b)
-        | ExprKind::AssignOp(_, a, b)
-        | ExprKind::BinOp(_, a, b)
-        | ExprKind::Call(a, b)
-        | ExprKind::Index(a, b)
-        | ExprKind::AssignField(a, _, b)
-        | ExprKind::UpdateField(a, _, b) => {
-            walk_expr_for_locals(package, *a, bound, context);
-            walk_expr_for_locals(package, *b, bound, context);
-        }
-        ExprKind::AssignIndex(a, b, c) | ExprKind::UpdateIndex(a, b, c) => {
-            walk_expr_for_locals(package, *a, bound, context);
-            walk_expr_for_locals(package, *b, bound, context);
-            walk_expr_for_locals(package, *c, bound, context);
-        }
-        ExprKind::Block(block_id) => {
-            let mut block_scope = bound.clone();
-            walk_block_for_locals(package, *block_id, &mut block_scope, context);
-        }
-        ExprKind::Fail(e) | ExprKind::Field(e, _) | ExprKind::Return(e) | ExprKind::UnOp(_, e) => {
-            walk_expr_for_locals(package, *e, bound, context);
-        }
-        ExprKind::If(cond, body, otherwise) => {
-            walk_expr_for_locals(package, *cond, bound, context);
-            walk_expr_for_locals(package, *body, bound, context);
-            if let Some(e) = otherwise {
-                walk_expr_for_locals(package, *e, bound, context);
-            }
-        }
-        ExprKind::Range(s, st, e) => {
-            if let Some(x) = s {
-                walk_expr_for_locals(package, *x, bound, context);
-            }
-            if let Some(x) = st {
-                walk_expr_for_locals(package, *x, bound, context);
-            }
-            if let Some(x) = e {
-                walk_expr_for_locals(package, *x, bound, context);
-            }
-        }
-        ExprKind::Struct(_, copy, fields) => {
-            if let Some(c) = copy {
-                walk_expr_for_locals(package, *c, bound, context);
-            }
-            for fa in fields {
-                walk_expr_for_locals(package, fa.value, bound, context);
-            }
-        }
-        ExprKind::String(components) => {
-            for c in components {
-                if let qsc_fir::fir::StringComponent::Expr(e) = c {
-                    walk_expr_for_locals(package, *e, bound, context);
+            ExprKind::Closure(ids, _) => {
+                for &var_id in ids {
+                    check_local_reference(id, var_id, &self.bound, &self.context);
                 }
             }
+            _ => {}
         }
-        ExprKind::While(cond, block) => {
-            walk_expr_for_locals(package, *cond, bound, context);
-            let mut block_scope = bound.clone();
-            walk_block_for_locals(package, *block, &mut block_scope, context);
-        }
-        ExprKind::Closure(_, _) | ExprKind::Hole | ExprKind::Lit(_) | ExprKind::Var(_, _) => {}
+        visit::walk_expr(self, id);
     }
 }
 
