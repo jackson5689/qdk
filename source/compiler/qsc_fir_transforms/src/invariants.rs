@@ -57,7 +57,7 @@ use crate::{CallableSpecId, CallableSpecKind};
 
 /// The level of invariant checking to perform, corresponding to which passes
 /// have already been applied.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum InvariantLevel {
     /// After monomorphization: no `Ty::Param` in reachable code.
     PostMono,
@@ -98,103 +98,6 @@ pub enum InvariantLevel {
     PostAll,
 }
 
-impl InvariantLevel {
-    /// Returns `true` when this level is at or after monomorphization.
-    fn is_post_mono_or_later(self) -> bool {
-        matches!(
-            self,
-            Self::PostMono
-                | Self::PostReturnUnify
-                | Self::PostDefunc
-                | Self::PostUdtErase
-                | Self::PostTupleCompLower
-                | Self::PostTupleDecompose
-                | Self::PostArgPromote
-                | Self::PostGc
-                | Self::PostItemDce
-                | Self::PostAll
-        )
-    }
-
-    /// Returns `true` when this level is at or after return unification.
-    fn is_post_return_unify_or_later(self) -> bool {
-        matches!(
-            self,
-            Self::PostReturnUnify
-                | Self::PostDefunc
-                | Self::PostUdtErase
-                | Self::PostTupleCompLower
-                | Self::PostTupleDecompose
-                | Self::PostArgPromote
-                | Self::PostGc
-                | Self::PostItemDce
-                | Self::PostAll
-        )
-    }
-
-    /// Returns `true` when this level is at or after defunctionalization.
-    fn is_post_defunc_or_later(self) -> bool {
-        matches!(
-            self,
-            Self::PostDefunc
-                | Self::PostUdtErase
-                | Self::PostTupleCompLower
-                | Self::PostTupleDecompose
-                | Self::PostArgPromote
-                | Self::PostGc
-                | Self::PostItemDce
-                | Self::PostAll
-        )
-    }
-
-    /// Returns `true` when this level is at or after UDT erasure.
-    fn is_post_udt_erase_or_later(self) -> bool {
-        matches!(
-            self,
-            Self::PostUdtErase
-                | Self::PostTupleCompLower
-                | Self::PostTupleDecompose
-                | Self::PostArgPromote
-                | Self::PostGc
-                | Self::PostItemDce
-                | Self::PostAll
-        )
-    }
-
-    /// Returns `true` when this level is at or after tuple comparison lowering.
-    fn is_post_tuple_comp_lower_or_later(self) -> bool {
-        matches!(
-            self,
-            Self::PostTupleCompLower
-                | Self::PostTupleDecompose
-                | Self::PostArgPromote
-                | Self::PostGc
-                | Self::PostItemDce
-                | Self::PostAll
-        )
-    }
-
-    /// Returns `true` when this level is at or after tuple-decompose.
-    fn is_post_tuple_decompose_or_later(self) -> bool {
-        matches!(
-            self,
-            Self::PostTupleDecompose
-                | Self::PostArgPromote
-                | Self::PostGc
-                | Self::PostItemDce
-                | Self::PostAll
-        )
-    }
-
-    /// Returns `true` when this level is at or after argument promotion.
-    fn is_post_arg_promote_or_later(self) -> bool {
-        matches!(
-            self,
-            Self::PostArgPromote | Self::PostGc | Self::PostItemDce | Self::PostAll
-        )
-    }
-}
-
 /// Checks FIR structural invariants on entry-reachable code.
 ///
 /// The invariant walk is scoped to items reachable from the target package's
@@ -225,7 +128,7 @@ pub fn check(store: &PackageStore, package_id: qsc_fir::fir::PackageId, level: I
     };
 
     let reachable = collect_reachable_from_entry(store, package_id);
-    if level.is_post_udt_erase_or_later() {
+    if level >= InvariantLevel::PostUdtErase {
         let reachable_packages = collect_reachable_package_closure(package_id, &reachable);
         for reachable_package_id in reachable_packages {
             let reachable_package = store.get(reachable_package_id);
@@ -238,11 +141,11 @@ pub fn check(store: &PackageStore, package_id: qsc_fir::fir::PackageId, level: I
 
     check_reachable_invariants(store, package_id, &reachable, level);
 
-    if level.is_post_defunc_or_later() {
+    if level >= InvariantLevel::PostDefunc {
         check_expr_id_ownership(store, package_id, &reachable, entry_id);
     }
 
-    if level.is_post_return_unify_or_later() {
+    if level >= InvariantLevel::PostReturnUnify {
         check_non_unit_block_tails(store, package_id, &reachable);
     }
 
@@ -760,15 +663,15 @@ fn check_reachable_invariants(
             // invariant checks.
             check_type_invariants(&decl.output, level, "callable output type");
 
-            if level.is_post_defunc_or_later() {
+            if level >= InvariantLevel::PostDefunc {
                 check_no_arrow_params(item_pkg, decl);
             }
 
-            if level.is_post_arg_promote_or_later() {
+            if level >= InvariantLevel::PostArgPromote {
                 check_callable_input_pattern_shapes(item_pkg, decl);
             }
 
-            if level.is_post_return_unify_or_later() {
+            if level >= InvariantLevel::PostReturnUnify {
                 check_no_returns(item_pkg, decl);
             }
 
@@ -785,7 +688,7 @@ fn check_reachable_invariants(
                 CallableImpl::Intrinsic => {}
             }
 
-            if level.is_post_mono_or_later() {
+            if level >= InvariantLevel::PostMono {
                 check_local_var_consistency(item_pkg, decl);
             }
 
@@ -1041,7 +944,7 @@ fn check_stmt_types(
         StmtKind::Expr(e) | StmtKind::Semi(e) => check_expr_types(store, package, *e, level),
         StmtKind::Local(_, pat, expr) => {
             check_pat_types(package, *pat, level);
-            if level.is_post_tuple_decompose_or_later() {
+            if level >= InvariantLevel::PostTupleDecompose {
                 check_tuple_pat_shape_matches_type(package, *pat, "local binding");
                 check_local_pat_for_nested_tuple_arrow(package, *pat);
             }
@@ -1113,7 +1016,7 @@ fn check_expr_type(
     }
 
     // After defunctionalization, no closures should remain in reachable code.
-    if level.is_post_defunc_or_later() {
+    if level >= InvariantLevel::PostDefunc {
         assert!(
             !matches!(&expr.kind, ExprKind::Closure(_, _)),
             "Expr {expr_id} is a Closure after defunctionalization"
@@ -1121,7 +1024,7 @@ fn check_expr_type(
     }
 
     // PostMono: no remaining generic args on Var references.
-    if level.is_post_mono_or_later()
+    if level >= InvariantLevel::PostMono
         && let ExprKind::Var(_, args) = &expr.kind
     {
         assert!(
@@ -1131,7 +1034,7 @@ fn check_expr_type(
     }
 
     // After UDT erasure, all Struct expressions must have been lowered.
-    if level.is_post_udt_erase_or_later() {
+    if level >= InvariantLevel::PostUdtErase {
         if matches!(&expr.kind, ExprKind::Struct(_, _, _)) {
             panic!(
                 "PostUdtErase invariant violation: Expr {expr_id} contains \
@@ -1162,7 +1065,7 @@ fn check_expr_type(
     }
 
     // After tuple comparison lowering, no BinOp(Eq/Neq) on non-empty tuple operands.
-    if level.is_post_tuple_comp_lower_or_later()
+    if level >= InvariantLevel::PostTupleCompLower
         && let ExprKind::BinOp(BinOp::Eq | BinOp::Neq, lhs_id, _) = &expr.kind
     {
         let lhs_ty = &package.get_expr(*lhs_id).ty;
@@ -1176,7 +1079,7 @@ fn check_expr_type(
     }
 
     // After defunctionalization, tuple expressions must have types with matching arity.
-    if level.is_post_defunc_or_later()
+    if level >= InvariantLevel::PostDefunc
         && let ExprKind::Tuple(es) = &expr.kind
         && let Ty::Tuple(tys) = &expr.ty
     {
@@ -1188,7 +1091,7 @@ fn check_expr_type(
         );
     }
 
-    if level.is_post_arg_promote_or_later()
+    if level >= InvariantLevel::PostArgPromote
         && let ExprKind::Call(callee_id, arg_id) = &expr.kind
     {
         check_call_shape_matches_callee(store, package, expr_id, *callee_id, *arg_id);
@@ -1351,18 +1254,18 @@ fn check_type_invariants(ty: &Ty, level: InvariantLevel, context: &str) {
     match ty {
         Ty::Param(_) => {
             assert!(
-                !level.is_post_mono_or_later(),
+                level < InvariantLevel::PostMono,
                 "{context} contains Ty::Param after monomorphization"
             );
         }
         Ty::Arrow(arrow) => {
-            if level.is_post_mono_or_later() {
+            if level >= InvariantLevel::PostMono {
                 assert!(
                     !matches!(arrow.functors, FunctorSet::Param(_)),
                     "{context} contains FunctorSet::Param after monomorphization"
                 );
             }
-            if level.is_post_defunc_or_later() {
+            if level >= InvariantLevel::PostDefunc {
                 // `Ty::Arrow` leaves are allowed on callable outputs and
                 // cross-package items; the `PostDefunc` invariant targets
                 // arrow-typed callable *parameters*, enforced by
@@ -1379,7 +1282,7 @@ fn check_type_invariants(ty: &Ty, level: InvariantLevel, context: &str) {
         }
         Ty::Udt(_) => {
             assert!(
-                !level.is_post_udt_erase_or_later(),
+                level < InvariantLevel::PostUdtErase,
                 "{context} contains Ty::Udt after UDT erasure"
             );
         }
